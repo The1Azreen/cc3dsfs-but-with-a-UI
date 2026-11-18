@@ -48,3 +48,10 @@ winresource = "0.1"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
