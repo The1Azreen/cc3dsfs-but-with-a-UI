@@ -668,6 +668,7 @@ dependencies = [
  "dirs",
  "libloading 0.9.0",
  "nusb",
+ "png",
  "raw-window-handle",
  "serde",
  "serde_json",

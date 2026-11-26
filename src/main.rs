@@ -9,6 +9,7 @@ mod hdr;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod layout;
 mod presets;
+mod screenshot;
 mod settings;
 mod view;
 
@@ -95,7 +96,7 @@ impl App {
         ui.set_volume(s.volume as f32);
         ui.set_muted(s.muted);
         ui.set_enable_3d(s.enable_3d);
-        ui.set_mode_3d(s.mode_3d.clamp(0, 1));
+        ui.set_mode_3d(s.mode_3d.clamp(0, 2));
         ui.set_split_windows(s.split_windows);
         ui.set_auto_connect(s.auto_connect);
         ui.set_theme(s.theme);
@@ -309,6 +310,7 @@ impl App {
                 self.ui.set_hdr_output(false);
                 self.ui.invoke_settings_changed();
             }
+            hdr::HdrEvent::Screenshot => self.take_screenshot(),
             hdr::HdrEvent::Error(e) => self.toast(&e),
         }
     }
@@ -386,13 +388,30 @@ impl App {
         });
     }
 
-    fn render_last_frame(&self) {
+    /// The last captured frame as currently shown, or None before the first frame.
+    fn current_screens(&self) -> Option<view::Screens> {
         let frame = self.last_frame.borrow();
-        let Some(frame) = frame.as_ref() else { return };
+        let frame = frame.as_ref()?;
         let s = self.settings.borrow();
         let crop_index = if frame.is_3ds { s.crop_3ds } else { s.crop_ds };
         let crop = view::crop_for(frame.is_3ds, s.game_crops, crop_index);
-        let screens = view::render(frame, crop, s.top_rotation, s.bottom_rotation, s.mode_3d == 1);
+        Some(view::render(frame, crop, s.top_rotation, s.bottom_rotation, view::Mode3d::from_i32(s.mode_3d)))
+    }
+
+    /// Save the shown screens as PNGs (F12 or the Screenshot button).
+    fn take_screenshot(&self) {
+        let Some(screens) = self.current_screens() else {
+            self.toast("Nothing to capture yet");
+            return;
+        };
+        match screenshot::save(screens.top.as_ref(), screens.bottom.as_ref()) {
+            Ok(dir) => self.toast(&format!("Screenshot saved to {}", dir.display())),
+            Err(e) => self.toast(&format!("Could not save screenshot: {e}")),
+        }
+    }
+
+    fn render_last_frame(&self) {
+        let Some(screens) = self.current_screens() else { return };
         let top = screens.top.as_ref().map(view::plane_to_image).unwrap_or_default();
         let bottom = screens.bottom.as_ref().map(view::plane_to_image).unwrap_or_default();
         #[cfg(windows)]
@@ -702,6 +721,8 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    ui.on_screenshot(|| with_app(|app| app.take_screenshot()));
+
     ui.on_quit(|| {
         let _ = slint::quit_event_loop();
     });
@@ -730,6 +751,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
         let f11 = SharedString::from(slint::platform::Key::F11);
         let escape = SharedString::from(slint::platform::Key::Escape);
+        let f12 = SharedString::from(slint::platform::Key::F12);
         bottom.on_key(move |text| {
             with_app(|app| {
                 if text == f11 {
@@ -737,6 +759,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         let window = bottom.window();
                         window.set_fullscreen(!window.is_fullscreen());
                     }
+                } else if text == f12 {
+                    app.take_screenshot();
                 } else if text == escape {
                     app.ui.set_menu_open(true);
                     let _ = app.ui.show();

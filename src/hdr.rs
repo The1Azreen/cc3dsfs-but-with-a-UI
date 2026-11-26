@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F12};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCSTR, s, w};
 
@@ -38,6 +38,8 @@ pub enum HdrEvent {
     OpenMenu,
     /// The window was closed (Alt+F4).
     Closed,
+    /// F12 in the HDR window.
+    Screenshot,
     Error(String),
 }
 
@@ -221,6 +223,7 @@ pub fn filter_mean(style: i32, edge: f32, cell: f32) -> f32 {
 #[derive(Default)]
 struct WindowEvents {
     open_menu: bool,
+    screenshot: bool,
     closed: bool,
     resized: bool,
 }
@@ -243,6 +246,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // and would see a key that is still held as a second Esc press.
         WM_KEYUP if wparam.0 as u16 == VK_ESCAPE.0 => {
             note(|e| e.open_menu = true);
+            LRESULT(0)
+        }
+        WM_KEYUP if wparam.0 as u16 == VK_F12.0 => {
+            note(|e| e.screenshot = true);
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
@@ -315,6 +322,9 @@ fn run(rx: Receiver<Command>, events: &dyn Fn(HdrEvent), refresh_hz: &AtomicU32)
         let window_events = WINDOW_EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()));
         if window_events.open_menu {
             events(HdrEvent::OpenMenu);
+        }
+        if window_events.screenshot {
+            events(HdrEvent::Screenshot);
         }
         if window_events.closed {
             events(HdrEvent::Closed);
