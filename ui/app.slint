@@ -222,6 +222,7 @@ export component AppWindow inherits Window {
     in-out property <int> audio-device-index;
     in-out property <bool> enable-3d;
     in-out property <int> mode-3d;
+    in-out property <bool> swap-eyes;
     in-out property <bool> fullscreen;
     in-out property <bool> split-windows;
     in-out property <bool> auto-connect: true;
@@ -814,10 +815,19 @@ export component AppWindow inherits Window {
                         prev => { root.mode-3d = root.cycle(root.mode-3d, 3, -1); root.changed(); }
                         next => { root.mode-3d = root.cycle(root.mode-3d, 3, 1); root.changed(); }
                     }
-                    if root.mode-3d == 2: Row {
-                        label: "Red/cyan glasses";
-                        hint: root.enable-3d ? "Red lens over the left eye. Turn the console's 3D slider up." : "Turn on \"Capture in 3D\" first";
+                    ToggleRow {
+                        label: "Swap eyes";
                         alt: true;
+                        checked <=> root.swap-eyes;
+                        toggled => { root.changed(); }
+                    }
+                    if root.mode-3d != 0 && !root.enable-3d: Row {
+                        label: "3D capture is off";
+                        hint: "Turn on \"Capture in 3D\" to see this mode";
+                    }
+                    if root.mode-3d == 2 && root.enable-3d: Row {
+                        label: "Red/cyan glasses";
+                        hint: root.swap-eyes ? "Red lens over the right eye. Turn the console's 3D slider up." : "Red lens over the left eye. Turn the console's 3D slider up.";
                     }
                 }
 

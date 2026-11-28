@@ -124,29 +124,48 @@ pub fn crop_for(is_3ds: bool, game_crops: bool, index: i32) -> &'static Crop {
     list.get(index.max(0) as usize).copied().unwrap_or(list[0])
 }
 
+/// Builds a `w`×`h` image (before rotation) from `pixel(x, y)`, rotated
+/// clockwise by `rotation` degrees, in one pass with one allocation.
+#[inline]
+fn build(w: usize, h: usize, rotation: i32, pixel: impl Fn(usize, usize) -> [u8; 3]) -> Plane {
+    let rot = rotation.rem_euclid(360) / 90;
+    let (out_w, out_h) = if rot % 2 == 1 { (h, w) } else { (w, h) };
+    let mut dst = vec![0u8; out_w * out_h * 3];
+    if rot == 0 {
+        // The common case: rows in order, no index math per pixel.
+        for (y, row) in dst.chunks_exact_mut(w * 3).enumerate() {
+            for (x, d) in row.chunks_exact_mut(3).enumerate() {
+                d.copy_from_slice(&pixel(x, y));
+            }
+        }
+    } else {
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = match rot {
+                    1 => (h - 1 - y, x),
+                    2 => (w - 1 - x, h - 1 - y),
+                    _ => (y, w - 1 - x),
+                };
+                let d = (dy * out_w + dx) * 3;
+                dst[d..d + 3].copy_from_slice(&pixel(x, y));
+            }
+        }
+    }
+    Plane { width: out_w, height: out_h, rgb: dst }
+}
+
+#[inline]
+fn px(plane: &Plane, x: usize, y: usize) -> [u8; 3] {
+    let i = (y * plane.width + x) * 3;
+    [plane.rgb[i], plane.rgb[i + 1], plane.rgb[i + 2]]
+}
+
 /// Crop then rotate (clockwise, in degrees).
 pub fn transform_plane(plane: &Plane, crop: Rect, rotation: i32) -> Option<Plane> {
     if crop.w == 0 || crop.h == 0 {
         return None;
     }
-    let rot = rotation.rem_euclid(360) / 90;
-    let (out_w, out_h) = if rot % 2 == 1 { (crop.h, crop.w) } else { (crop.w, crop.h) };
-    let mut dst = vec![0u8; out_w * out_h * 3];
-    for y in 0..crop.h {
-        let src_row = ((crop.y + y) * plane.width + crop.x) * 3;
-        for x in 0..crop.w {
-            let (dx, dy) = match rot {
-                0 => (x, y),
-                1 => (crop.h - 1 - y, x),
-                2 => (crop.w - 1 - x, crop.h - 1 - y),
-                _ => (y, crop.w - 1 - x),
-            };
-            let s = src_row + x * 3;
-            let d = (dy * out_w + dx) * 3;
-            dst[d..d + 3].copy_from_slice(&plane.rgb[s..s + 3]);
-        }
-    }
-    Some(Plane { width: out_w, height: out_h, rgb: dst })
+    Some(build(crop.w, crop.h, rotation, |x, y| px(plane, crop.x + x, crop.y + y)))
 }
 
 pub fn plane_to_image(plane: &Plane) -> Image {
@@ -154,35 +173,21 @@ pub fn plane_to_image(plane: &Plane) -> Image {
     Image::from_rgb8(buf)
 }
 
-/// Left and right eye next to each other, for side-by-side 3D output.
-pub fn side_by_side(left: &Plane, right: &Plane) -> Plane {
-    let w = left.width + right.width;
-    let mut rgb = vec![0u8; w * left.height * 3];
-    for y in 0..left.height {
-        let row = y * w * 3;
-        rgb[row..row + left.width * 3].copy_from_slice(&left.rgb[y * left.width * 3..(y + 1) * left.width * 3]);
-        rgb[row + left.width * 3..row + w * 3].copy_from_slice(&right.rgb[y * right.width * 3..(y + 1) * right.width * 3]);
-    }
-    Plane { width: w, height: left.height, rgb }
-}
-
-/// Red/cyan anaglyph: both eyes merged into one image for red/cyan
-/// (red/blue) glasses, red lens over the left eye. Uses Eric Dubois'
-/// least-squares matrices, which ghost less and keep more colour than
-/// putting the left eye's red next to the right eye's green and blue.
-pub fn anaglyph(left: &Plane, right: &Plane) -> Plane {
+/// One red/cyan anaglyph pixel, red lens over the left eye. Uses Eric
+/// Dubois' least-squares matrices, which ghost less and keep more colour
+/// than putting the left eye's red next to the right eye's green and blue.
+#[inline]
+fn anaglyph_px(l: [u8; 3], r: [u8; 3]) -> [u8; 3] {
     // Rows: output R, G, B. Columns: input R, G, B. Scaled by 1024.
     const L: [[i32; 3]; 3] = [[467, 512, 180], [-41, -39, -16], [-15, -22, -5]];
     const R: [[i32; 3]; 3] = [[-44, -90, -2], [387, 752, -18], [-74, -116, 1255]];
-    let mut rgb = vec![0u8; left.rgb.len()];
-    for ((out, l), r) in rgb.chunks_exact_mut(3).zip(left.rgb.chunks_exact(3)).zip(right.rgb.chunks_exact(3)) {
-        let (l, r) = ([l[0] as i32, l[1] as i32, l[2] as i32], [r[0] as i32, r[1] as i32, r[2] as i32]);
-        for c in 0..3 {
-            let v = L[c][0] * l[0] + L[c][1] * l[1] + L[c][2] * l[2] + R[c][0] * r[0] + R[c][1] * r[1] + R[c][2] * r[2];
-            out[c] = ((v + 512) >> 10).clamp(0, 255) as u8;
-        }
+    let (l, r) = ([l[0] as i32, l[1] as i32, l[2] as i32], [r[0] as i32, r[1] as i32, r[2] as i32]);
+    let mut out = [0u8; 3];
+    for c in 0..3 {
+        let v = L[c][0] * l[0] + L[c][1] * l[1] + L[c][2] * l[2] + R[c][0] * r[0] + R[c][1] * r[1] + R[c][2] * r[2];
+        out[c] = ((v + 512) >> 10).clamp(0, 255) as u8;
     }
-    Plane { width: left.width, height: left.height, rgb }
+    out
 }
 
 /// How a 3D top screen is shown (`Settings::mode_3d`).
@@ -209,26 +214,27 @@ pub struct Screens {
     pub bottom: Option<Plane>,
 }
 
-pub fn render(frame: &Frame, crop: &Crop, top_rotation: i32, bottom_rotation: i32, mode_3d: Mode3d) -> Screens {
+/// Crops, combines the 3D eyes and rotates in a single pass per screen.
+/// `swap_eyes` treats the right eye as the left (for cyan/red glasses, or a
+/// side-by-side display that expects right eye first).
+pub fn render(frame: &Frame, crop: &Crop, top_rotation: i32, bottom_rotation: i32, mode_3d: Mode3d, swap_eyes: bool) -> Screens {
+    let c = crop.top;
     let top = match &frame.top_right {
-        Some(right) if mode_3d != Mode3d::LeftEye && crop.top.w > 0 => {
-            let (left, right) = (crop_plane(&frame.top, crop.top), crop_plane(right, crop.top));
-            let combined = if mode_3d == Mode3d::SideBySide { side_by_side(&left, &right) } else { anaglyph(&left, &right) };
-            let full = r(0, 0, combined.width, combined.height);
-            transform_plane(&combined, full, top_rotation)
+        Some(right) if c.w > 0 && c.h > 0 => {
+            let (l, r) = if swap_eyes { (right, &frame.top) } else { (&frame.top, right) };
+            Some(match mode_3d {
+                Mode3d::LeftEye => build(c.w, c.h, top_rotation, |x, y| px(l, c.x + x, c.y + y)),
+                Mode3d::SideBySide => build(c.w * 2, c.h, top_rotation, |x, y| {
+                    if x < c.w { px(l, c.x + x, c.y + y) } else { px(r, c.x + x - c.w, c.y + y) }
+                }),
+                Mode3d::Anaglyph => {
+                    build(c.w, c.h, top_rotation, |x, y| anaglyph_px(px(l, c.x + x, c.y + y), px(r, c.x + x, c.y + y)))
+                }
+            })
         }
-        _ => transform_plane(&frame.top, crop.top, top_rotation),
+        _ => transform_plane(&frame.top, c, top_rotation),
     };
     Screens { top, bottom: transform_plane(&frame.bottom, crop.bottom, bottom_rotation) }
-}
-
-fn crop_plane(plane: &Plane, crop: Rect) -> Plane {
-    let mut rgb = Vec::with_capacity(crop.w * crop.h * 3);
-    for y in crop.y..crop.y + crop.h {
-        let s = (y * plane.width + crop.x) * 3;
-        rgb.extend_from_slice(&plane.rgb[s..s + crop.w * 3]);
-    }
-    Plane { width: crop.w, height: crop.h, rgb }
 }
 
 #[cfg(test)]
@@ -239,33 +245,66 @@ mod tests {
         Plane { width: w, height: h, rgb: px.repeat(w * h) }
     }
 
+    fn frame_3d(left: [u8; 3], right: [u8; 3]) -> Frame {
+        Frame {
+            is_3ds: true,
+            top: solid(TOP_WIDTH_3DS, HEIGHT_3DS, left),
+            top_right: Some(solid(TOP_WIDTH_3DS, HEIGHT_3DS, right)),
+            bottom: solid(BOT_WIDTH_3DS, HEIGHT_3DS, [0; 3]),
+        }
+    }
+
     #[test]
     fn anaglyph_sends_left_eye_to_red_and_right_eye_to_cyan() {
-        let (white, black) = (solid(4, 2, [255; 3]), solid(4, 2, [0; 3]));
-        let left_only = anaglyph(&white, &black);
-        assert_eq!((left_only.width, left_only.height, left_only.rgb.len()), (4, 2, 24));
-        assert_eq!(&left_only.rgb[..3], &[255, 0, 0]);
-        let right_only = anaglyph(&black, &white);
-        assert_eq!(&right_only.rgb[..3], &[0, 255, 255]);
+        assert_eq!(anaglyph_px([255; 3], [0; 3]), [255, 0, 0]);
+        assert_eq!(anaglyph_px([0; 3], [255; 3]), [0, 255, 255]);
+        let out = anaglyph_px([255, 0, 0], [0; 3]);
+        assert!(out[0] > 100 && out[1] == 0 && out[2] == 0, "{out:?}");
     }
 
     #[test]
-    fn anaglyph_keeps_red_in_red_channel() {
-        let out = anaglyph(&solid(1, 1, [255, 0, 0]), &solid(1, 1, [0; 3]));
-        assert!(out.rgb[0] > 100 && out.rgb[1] == 0 && out.rgb[2] == 0, "{:?}", out.rgb);
-    }
-
-    #[test]
-    fn anaglyph_mode_keeps_top_screen_size() {
-        let frame = Frame {
-            is_3ds: true,
-            top: solid(TOP_WIDTH_3DS, HEIGHT_3DS, [10; 3]),
-            top_right: Some(solid(TOP_WIDTH_3DS, HEIGHT_3DS, [20; 3])),
-            bottom: solid(BOT_WIDTH_3DS, HEIGHT_3DS, [0; 3]),
-        };
-        let top = render(&frame, &CROPS_3DS[0], 90, 0, Mode3d::Anaglyph).top.unwrap();
+    fn modes_keep_expected_sizes() {
+        let frame = frame_3d([10; 3], [20; 3]);
+        let top = render(&frame, &CROPS_3DS[0], 90, 0, Mode3d::Anaglyph, false).top.unwrap();
         assert_eq!((top.width, top.height), (HEIGHT_3DS, TOP_WIDTH_3DS));
-        let sbs = render(&frame, &CROPS_3DS[0], 0, 0, Mode3d::SideBySide).top.unwrap();
+        let sbs = render(&frame, &CROPS_3DS[0], 0, 0, Mode3d::SideBySide, false).top.unwrap();
         assert_eq!(sbs.width, TOP_WIDTH_3DS * 2);
+    }
+
+    #[test]
+    fn swap_eyes_swaps_sides_and_colours() {
+        let frame = frame_3d([255; 3], [0; 3]);
+        let sbs = render(&frame, &CROPS_3DS[0], 0, 0, Mode3d::SideBySide, true).top.unwrap();
+        assert_eq!(px(&sbs, 0, 0), [0; 3]);
+        assert_eq!(px(&sbs, TOP_WIDTH_3DS, 0), [255; 3]);
+        let ana = render(&frame, &CROPS_3DS[0], 0, 0, Mode3d::Anaglyph, true).top.unwrap();
+        assert_eq!(px(&ana, 0, 0), [0, 255, 255]);
+        let left = render(&frame, &CROPS_3DS[0], 0, 0, Mode3d::LeftEye, true).top.unwrap();
+        assert_eq!(px(&left, 5, 5), [0; 3]);
+    }
+
+    /// The fused pass gives the same pixels as cropping, then rotating, step by step.
+    #[test]
+    fn rotation_matches_reference() {
+        let mut plane = solid(5, 3, [0; 3]);
+        for (i, b) in plane.rgb.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let crop = r(1, 1, 3, 2);
+        for rot in [0, 90, 180, 270] {
+            let out = transform_plane(&plane, crop, rot).unwrap();
+            let (w, h) = (crop.w, crop.h);
+            for y in 0..h {
+                for x in 0..w {
+                    let (dx, dy) = match rot / 90 {
+                        0 => (x, y),
+                        1 => (h - 1 - y, x),
+                        2 => (w - 1 - x, h - 1 - y),
+                        _ => (y, w - 1 - x),
+                    };
+                    assert_eq!(px(&out, dx, dy), px(&plane, crop.x + x, crop.y + y), "rot {rot}");
+                }
+            }
+        }
     }
 }

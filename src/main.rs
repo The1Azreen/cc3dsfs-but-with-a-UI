@@ -57,6 +57,8 @@ struct App {
     /// Board serial from `--device`: this window only connects to that board,
     /// so two windows can show two boards.
     pinned_device: Option<String>,
+    /// Settings are written once changes settle, not on every slider step.
+    save_timer: slint::Timer,
 }
 
 thread_local! {
@@ -97,6 +99,7 @@ impl App {
         ui.set_muted(s.muted);
         ui.set_enable_3d(s.enable_3d);
         ui.set_mode_3d(s.mode_3d.clamp(0, 2));
+        ui.set_swap_eyes(s.swap_eyes);
         ui.set_split_windows(s.split_windows);
         ui.set_auto_connect(s.auto_connect);
         ui.set_theme(s.theme);
@@ -136,6 +139,7 @@ impl App {
         s.muted = ui.get_muted();
         s.enable_3d = ui.get_enable_3d();
         s.mode_3d = ui.get_mode_3d();
+        s.swap_eyes = ui.get_swap_eyes();
         s.split_windows = ui.get_split_windows();
         s.auto_connect = ui.get_auto_connect();
         s.theme = ui.get_theme();
@@ -162,9 +166,7 @@ impl App {
     /// Apply settings that need more than a property change.
     fn apply_settings(&self, previous: &Settings) {
         let s = self.settings.borrow().clone();
-        if let Err(e) = s.save() {
-            self.toast(&format!("Could not save settings: {e}"));
-        }
+        self.schedule_save();
         {
             let audio = self.audio.borrow();
             audio.settings.set_volume(s.volume as f32 / 100.0);
@@ -186,6 +188,18 @@ impl App {
             self.capture.connect(self.pinned_device.clone());
         }
         self.render_last_frame();
+    }
+
+    /// Save settings 500 ms after the last change (restarts on each change).
+    fn schedule_save(&self) {
+        self.save_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(500), || with_app(|app| app.save_now()));
+    }
+
+    fn save_now(&self) {
+        self.save_timer.stop();
+        if let Err(e) = self.settings.borrow().save() {
+            self.toast(&format!("Could not save settings: {e}"));
+        }
     }
 
     fn open_audio(&self) {
@@ -395,7 +409,7 @@ impl App {
         let s = self.settings.borrow();
         let crop_index = if frame.is_3ds { s.crop_3ds } else { s.crop_ds };
         let crop = view::crop_for(frame.is_3ds, s.game_crops, crop_index);
-        Some(view::render(frame, crop, s.top_rotation, s.bottom_rotation, view::Mode3d::from_i32(s.mode_3d)))
+        Some(view::render(frame, crop, s.top_rotation, s.bottom_rotation, view::Mode3d::from_i32(s.mode_3d), s.swap_eyes))
     }
 
     /// Save the shown screens as PNGs (F12 or the Screenshot button).
@@ -611,6 +625,7 @@ fn main() -> Result<(), slint::PlatformError> {
         bfi_bottom: RefCell::new(bfi::Bfi::default()),
         bfi_supported: Cell::new(false),
         pinned_device,
+        save_timer: slint::Timer::default(),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
 
@@ -729,6 +744,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.on_power(|action| {
         with_app(|app| {
+            // Don't lose a change made just before powering off.
+            app.save_now();
             if let Err(e) = power_command(action.as_str()) {
                 app.toast(&format!("Could not {action}: {e}"));
             }
@@ -807,7 +824,7 @@ fn main() -> Result<(), slint::PlatformError> {
         if !app.kiosk {
             app.settings.borrow_mut().fullscreen = app.ui.window().is_fullscreen();
         }
-        let _ = app.settings.borrow().save();
+        app.save_now();
     });
     APP.with(|a| a.borrow_mut().take());
     drop(app);

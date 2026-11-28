@@ -30,6 +30,8 @@ pub struct Settings {
     pub enable_3d: bool,
     /// How 3D frames are shown: 0 = left eye, 1 = side by side, 2 = red/cyan anaglyph.
     pub mode_3d: i32,
+    /// Use the right eye as the left (cyan/red glasses, or right-eye-first displays).
+    pub swap_eyes: bool,
     pub fullscreen: bool,
     pub split_windows: bool,
     pub auto_connect: bool,
@@ -70,6 +72,7 @@ impl Default for Settings {
             audio_device: String::new(),
             enable_3d: false,
             mode_3d: 0,
+            swap_eyes: false,
             fullscreen: false,
             split_windows: false,
             auto_connect: true,
