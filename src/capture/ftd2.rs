@@ -286,6 +286,7 @@ impl Session for Ftd2Session {
                 next[..CAPTURE_SIZE - sync_at].copy_from_slice(&curr[sync_at..]);
                 std::mem::swap(&mut curr, &mut next);
                 next_size = sync_at;
+                out.bad_frame();
                 continue;
             }
             next_size = CAPTURE_SIZE;
@@ -297,6 +298,7 @@ impl Session for Ftd2Session {
             }
             let data = &curr[offset..real_len];
             if data.len() < VIDEO_SIZE_DS {
+                out.bad_frame();
                 continue;
             }
             let audio = frame::audio_after_video(data, VIDEO_SIZE_DS, MAX_SAMPLES);

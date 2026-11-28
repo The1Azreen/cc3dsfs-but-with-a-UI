@@ -37,8 +37,13 @@ This is a Rust rewrite of [cc3dsfs](https://github.com/Lorenzooone/cc3dsfs) by L
 - The built-in crops from the original (DS, GBA, Virtual Console), plus optional game-specific crops.
 - Screen rotation for each screen.
 - Audio with volume, mute and output device selection, tuned for low latency.
-- 3D capture, shown as the left eye only, side by side, or as a red/cyan anaglyph for 3D glasses.
-- Screenshots (F12 or the Screenshot button in the HOME Menu), saved as PNGs in `Pictures\cc3dsfs`.
+- 3D capture, shown as the left eye only, side by side, or for 3D glasses (red/cyan, red/cyan grey, green/magenta or amber/blue), with swap eyes and a depth slider.
+- Screenshots (F12 or the Screenshot button in the HOME Menu), saved as PNGs in `Pictures\cc3dsfs` and copied to the clipboard on Windows.
+- GBA colour correction for GBA and Virtual Console games.
+- Audio delay (0–300 ms) to line sound up with a TV or upscaler that adds video lag.
+- Stats overlay: capture and shown frame rates, bad transfers, 2D/3D, USB 2/3.
+- Remembers the size and position of the main and bottom windows.
+- Shortcuts while capturing: 1–4 load a profile, Tab / Shift+Tab change the layout, D the 3D display, F the screen filter, G colour correction, S the stats overlay, M mute, F12 screenshot.
 - 4 profile slots; settings are saved automatically.
 - Seven console-colour themes.
 

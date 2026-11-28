@@ -8,7 +8,7 @@ mod ftd3;
 mod ftdi_ffi;
 mod legacy_usb;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -121,7 +121,13 @@ impl Output {
         self.shared.request_3d.load(Ordering::Relaxed)
     }
 
+    /// A transfer that had to be thrown away (wrong size, out of sync).
+    pub fn bad_frame(&self) {
+        self.shared.bad.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn push(&self, frame: Frame, audio: &[i16]) {
+        self.shared.captured.fetch_add(1, Ordering::Relaxed);
         if !audio.is_empty() {
             self.audio.push(audio);
         }
@@ -169,6 +175,9 @@ struct Shared {
     wanted_serial: Mutex<Option<String>>,
     latest: Mutex<Option<Frame>>,
     frame_pending: AtomicBool,
+    /// Frames received and transfers thrown away, since the last `take_stats`.
+    captured: AtomicU32,
+    bad: AtomicU32,
 }
 
 enum Command {
@@ -195,6 +204,8 @@ impl CaptureManager {
             wanted_serial: Mutex::new(None),
             latest: Mutex::new(None),
             frame_pending: AtomicBool::new(false),
+            captured: AtomicU32::new(0),
+            bad: AtomicU32::new(0),
         });
         let (tx, rx) = mpsc::channel();
         let events: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(events);
@@ -223,6 +234,11 @@ impl CaptureManager {
 
     pub fn set_3d(&self, enabled: bool) {
         self.shared.request_3d.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Frames received and bad transfers since the last call.
+    pub fn take_stats(&self) -> (u32, u32) {
+        (self.shared.captured.swap(0, Ordering::Relaxed), self.shared.bad.swap(0, Ordering::Relaxed))
     }
 
     pub fn take_frame(&self) -> Option<Frame> {

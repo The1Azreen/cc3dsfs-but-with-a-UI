@@ -2,7 +2,7 @@
 //! at the DS/3DS native rate, which is resampled to the output device rate.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -14,17 +14,34 @@ pub const SOURCE_RATE: f64 = 67_027_964.0 / 2048.0;
 const MAX_BUFFERED_SECONDS: f64 = 0.10;
 /// After an underrun, wait for this much audio before resuming.
 const RESUME_SECONDS: f64 = 0.03;
+/// Longest audio delay offered.
+pub const MAX_DELAY_MS: i32 = 300;
 
 #[derive(Default)]
 pub struct AudioQueue {
     samples: Mutex<VecDeque<[i16; 2]>>,
+    /// Extra buffering, in source samples, so sound plays this much later.
+    delay: AtomicUsize,
+}
+
+fn samples_for(seconds: f64) -> usize {
+    (SOURCE_RATE * seconds) as usize
 }
 
 impl AudioQueue {
+    /// Delay the sound by `ms` to line it up with a display that adds video lag.
+    pub fn set_delay_ms(&self, ms: i32) {
+        self.delay.store(samples_for(ms.clamp(0, MAX_DELAY_MS) as f64 / 1000.0), Ordering::Relaxed);
+    }
+
+    fn delay(&self) -> usize {
+        self.delay.load(Ordering::Relaxed)
+    }
+
     pub fn push(&self, interleaved: &[i16]) {
         let mut q = self.samples.lock().unwrap();
         q.extend(interleaved.chunks_exact(2).map(|c| [c[0], c[1]]));
-        let max = (SOURCE_RATE * MAX_BUFFERED_SECONDS) as usize;
+        let max = samples_for(MAX_BUFFERED_SECONDS) + self.delay();
         if q.len() > max {
             let excess = q.len() - max;
             q.drain(..excess);
@@ -124,17 +141,34 @@ struct Resampler {
     prev: [f32; 2],
     curr: [f32; 2],
     starved: bool,
+    /// The delay the buffer was last filled for.
+    delay: usize,
 }
 
 impl Resampler {
     fn new(queue: Arc<AudioQueue>, settings: Arc<AudioSettings>, output_rate: f64) -> Self {
-        Self { queue, settings, step: SOURCE_RATE / output_rate, pos: 0.0, prev: [0.0; 2], curr: [0.0; 2], starved: true }
+        Self { queue, settings, step: SOURCE_RATE / output_rate, pos: 0.0, prev: [0.0; 2], curr: [0.0; 2], starved: true, delay: 0 }
     }
 
     fn fill<T: Copy>(&mut self, data: &mut [T], channels: usize, convert: impl Fn(f32) -> T) {
         let gain = self.settings.gain();
+        let delay = self.queue.delay();
         let mut q = self.queue.samples.lock().unwrap();
-        if self.starved && q.len() as f64 >= SOURCE_RATE * RESUME_SECONDS {
+        // The steady buffer level is what playback started at, so the delay
+        // is the extra audio waited for before (re)starting.
+        let target = samples_for(RESUME_SECONDS) + delay;
+        if delay != self.delay {
+            if delay > self.delay {
+                // Pause until the extra audio has arrived.
+                self.starved = true;
+            } else if q.len() > target {
+                // Skip ahead to the shorter delay.
+                let excess = q.len() - target;
+                q.drain(..excess);
+            }
+            self.delay = delay;
+        }
+        if self.starved && q.len() >= target {
             self.starved = false;
         }
         for frame in data.chunks_mut(channels) {
@@ -169,5 +203,45 @@ impl Resampler {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resampler(queue: &Arc<AudioQueue>) -> Resampler {
+        let settings = Arc::new(AudioSettings { volume: AtomicU32::new(1.0f32.to_bits()), muted: AtomicBool::new(false) });
+        Resampler::new(queue.clone(), settings, SOURCE_RATE)
+    }
+
+    #[test]
+    fn delay_waits_for_more_audio_before_playing() {
+        let queue = Arc::new(AudioQueue::default());
+        queue.set_delay_ms(100);
+        let mut r = resampler(&queue);
+        let mut out = [0.0f32; 2];
+        // 50 ms buffered: under the 30 ms + 100 ms target, so still silent.
+        queue.push(&vec![1000i16; samples_for(0.05) * 2]);
+        r.fill(&mut out, 2, |v| v);
+        assert!(r.starved);
+        // Enough for the target: plays, and the cap leaves room for the delay.
+        queue.push(&vec![1000i16; samples_for(0.09) * 2]);
+        r.fill(&mut out, 2, |v| v);
+        assert!(!r.starved);
+        assert!(queue.samples.lock().unwrap().len() > samples_for(0.10));
+    }
+
+    #[test]
+    fn shorter_delay_skips_ahead() {
+        let queue = Arc::new(AudioQueue::default());
+        queue.set_delay_ms(200);
+        let mut r = resampler(&queue);
+        let mut out = [0.0f32; 2];
+        queue.push(&vec![0i16; samples_for(0.25) * 2]);
+        r.fill(&mut out, 2, |v| v);
+        queue.set_delay_ms(0);
+        r.fill(&mut out, 2, |v| v);
+        assert!(queue.samples.lock().unwrap().len() <= samples_for(RESUME_SECONDS));
     }
 }

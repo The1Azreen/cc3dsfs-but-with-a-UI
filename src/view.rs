@@ -160,7 +160,8 @@ fn px(plane: &Plane, x: usize, y: usize) -> [u8; 3] {
     [plane.rgb[i], plane.rgb[i + 1], plane.rgb[i + 2]]
 }
 
-/// Crop then rotate (clockwise, in degrees).
+/// Crop then rotate (clockwise, in degrees). The rotation test checks `build` with it.
+#[cfg(test)]
 pub fn transform_plane(plane: &Plane, crop: Rect, rotation: i32) -> Option<Plane> {
     if crop.w == 0 || crop.h == 0 {
         return None;
@@ -173,19 +174,103 @@ pub fn plane_to_image(plane: &Plane) -> Image {
     Image::from_rgb8(buf)
 }
 
-/// One red/cyan anaglyph pixel, red lens over the left eye. Uses Eric
-/// Dubois' least-squares matrices, which ghost less and keep more colour
-/// than putting the left eye's red next to the right eye's green and blue.
+/// Glasses colours for the anaglyph mode (`Settings::anaglyph_style`).
+/// The first lens colour goes over the left eye.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Anaglyph {
+    RedCyan,
+    RedCyanGrey,
+    GreenMagenta,
+    AmberBlue,
+}
+
+impl Anaglyph {
+    pub fn from_i32(style: i32) -> Self {
+        match style {
+            1 => Self::RedCyanGrey,
+            2 => Self::GreenMagenta,
+            3 => Self::AmberBlue,
+            _ => Self::RedCyan,
+        }
+    }
+
+    /// Left-eye and right-eye matrices. Rows: output R, G, B. Columns:
+    /// input R, G, B. Scaled by 1024. The colour ones are Eric Dubois'
+    /// least-squares matrices, which ghost less and keep more colour than
+    /// copying channels across; the grey one sends each eye's brightness
+    /// through its own lens.
+    fn matrices(self) -> ([[i32; 3]; 3], [[i32; 3]; 3]) {
+        const LUMA: [i32; 3] = [306, 601, 117];
+        match self {
+            Self::RedCyan => (
+                [[467, 512, 180], [-41, -39, -16], [-15, -22, -5]],
+                [[-44, -90, -2], [387, 752, -18], [-74, -116, 1255]],
+            ),
+            Self::RedCyanGrey => ([LUMA, [0; 3], [0; 3]], [[0; 3], LUMA, LUMA]),
+            Self::GreenMagenta => (
+                [[-63, -162, -40], [291, 684, 146], [-15, -28, 22]],
+                [[542, 722, 25], [-16, -15, -67], [9, 77, 960]],
+            ),
+            Self::AmberBlue => (
+                [[1087, -210, 306], [-27, 930, 70], [-39, -177, 23]],
+                [[-16, -126, -17], [6, 63, -17], [96, 189, 933]],
+            ),
+        }
+    }
+}
+
+/// One anaglyph pixel from the left and right eye's pixels.
 #[inline]
-fn anaglyph_px(l: [u8; 3], r: [u8; 3]) -> [u8; 3] {
-    // Rows: output R, G, B. Columns: input R, G, B. Scaled by 1024.
-    const L: [[i32; 3]; 3] = [[467, 512, 180], [-41, -39, -16], [-15, -22, -5]];
-    const R: [[i32; 3]; 3] = [[-44, -90, -2], [387, 752, -18], [-74, -116, 1255]];
+fn anaglyph_px(m: &([[i32; 3]; 3], [[i32; 3]; 3]), l: [u8; 3], r: [u8; 3]) -> [u8; 3] {
+    let (ml, mr) = m;
     let (l, r) = ([l[0] as i32, l[1] as i32, l[2] as i32], [r[0] as i32, r[1] as i32, r[2] as i32]);
     let mut out = [0u8; 3];
     for c in 0..3 {
-        let v = L[c][0] * l[0] + L[c][1] * l[1] + L[c][2] * l[2] + R[c][0] * r[0] + R[c][1] * r[1] + R[c][2] * r[2];
+        let v = ml[c][0] * l[0] + ml[c][1] * l[1] + ml[c][2] * l[2] + mr[c][0] * r[0] + mr[c][1] * r[1] + mr[c][2] * r[2];
         out[c] = ((v + 512) >> 10).clamp(0, 255) as u8;
+    }
+    out
+}
+
+/// Colour correction (`Settings::color_correction`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColorCorrection {
+    Off,
+    /// The GBA's washed-out LCD, for GBA and Virtual Console games, which the
+    /// 3DS shows with the raw, oversaturated colours. Pokefan531's GBA
+    /// colour matrix, applied in linear light (gamma 2.2).
+    Gba,
+}
+
+impl ColorCorrection {
+    pub fn from_i32(mode: i32) -> Self {
+        if mode == 1 { Self::Gba } else { Self::Off }
+    }
+}
+
+struct GbaTables {
+    to_linear: [f32; 256],
+    to_srgb: Vec<u8>,
+}
+
+const SRGB_STEPS: usize = 4096;
+
+fn gba_tables() -> &'static GbaTables {
+    static TABLES: std::sync::OnceLock<GbaTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| GbaTables {
+        to_linear: std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)),
+        to_srgb: (0..SRGB_STEPS).map(|i| ((i as f32 / (SRGB_STEPS - 1) as f32).powf(1.0 / 2.2) * 255.0).round() as u8).collect(),
+    })
+}
+
+#[inline]
+fn gba_px(t: &GbaTables, p: [u8; 3]) -> [u8; 3] {
+    const M: [[f32; 3]; 3] = [[0.82, 0.24, -0.06], [0.125, 0.665, 0.21], [0.195, 0.075, 0.73]];
+    let lin = [t.to_linear[p[0] as usize], t.to_linear[p[1] as usize], t.to_linear[p[2] as usize]];
+    let mut out = [0u8; 3];
+    for c in 0..3 {
+        let v = (M[c][0] * lin[0] + M[c][1] * lin[1] + M[c][2] * lin[2]).clamp(0.0, 1.0);
+        out[c] = t.to_srgb[(v * (SRGB_STEPS - 1) as f32).round() as usize];
     }
     out
 }
@@ -208,33 +293,79 @@ impl Mode3d {
     }
 }
 
+/// Everything about how a frame is turned into the shown screens.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderOptions {
+    pub top_rotation: i32,
+    pub bottom_rotation: i32,
+    pub mode_3d: Mode3d,
+    /// Treat the right eye as the left (cyan/red glasses, or a side-by-side
+    /// display that expects the right eye first).
+    pub swap_eyes: bool,
+    pub anaglyph: Anaglyph,
+    /// Source pixels each eye's image moves outwards (positive: further away).
+    pub depth_shift: i32,
+    pub color: ColorCorrection,
+}
+
+impl RenderOptions {
+    pub fn from_settings(s: &crate::settings::Settings) -> Self {
+        Self {
+            top_rotation: s.top_rotation,
+            bottom_rotation: s.bottom_rotation,
+            mode_3d: Mode3d::from_i32(s.mode_3d),
+            swap_eyes: s.swap_eyes,
+            anaglyph: Anaglyph::from_i32(s.anaglyph_style),
+            depth_shift: s.depth_shift,
+            color: ColorCorrection::from_i32(s.color_correction),
+        }
+    }
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self::from_settings(&crate::settings::Settings::default())
+    }
+}
+
 /// The two screens as shown: cropped, rotated, 3D eyes combined.
 pub struct Screens {
     pub top: Option<Plane>,
     pub bottom: Option<Plane>,
 }
 
-/// Crops, combines the 3D eyes and rotates in a single pass per screen.
-/// `swap_eyes` treats the right eye as the left (for cyan/red glasses, or a
-/// side-by-side display that expects right eye first).
-pub fn render(frame: &Frame, crop: &Crop, top_rotation: i32, bottom_rotation: i32, mode_3d: Mode3d, swap_eyes: bool) -> Screens {
+/// Crops, combines the 3D eyes, corrects colour and rotates, in a single
+/// pass per screen.
+pub fn render(frame: &Frame, crop: &Crop, o: &RenderOptions) -> Screens {
+    let gba = (o.color == ColorCorrection::Gba).then(gba_tables);
+    let fix = |p: [u8; 3]| match gba {
+        Some(t) => gba_px(t, p),
+        None => p,
+    };
+    let screen = |plane: &Plane, c: Rect, rotation: i32| {
+        (c.w > 0 && c.h > 0).then(|| build(c.w, c.h, rotation, |x, y| fix(px(plane, c.x + x, c.y + y))))
+    };
     let c = crop.top;
     let top = match &frame.top_right {
-        Some(right) if c.w > 0 && c.h > 0 => {
-            let (l, r) = if swap_eyes { (right, &frame.top) } else { (&frame.top, right) };
-            Some(match mode_3d {
-                Mode3d::LeftEye => build(c.w, c.h, top_rotation, |x, y| px(l, c.x + x, c.y + y)),
-                Mode3d::SideBySide => build(c.w * 2, c.h, top_rotation, |x, y| {
-                    if x < c.w { px(l, c.x + x, c.y + y) } else { px(r, c.x + x - c.w, c.y + y) }
-                }),
-                Mode3d::Anaglyph => {
-                    build(c.w, c.h, top_rotation, |x, y| anaglyph_px(px(l, c.x + x, c.y + y), px(r, c.x + x, c.y + y)))
-                }
+        Some(right) if o.mode_3d != Mode3d::LeftEye && c.w > 0 && c.h > 0 => {
+            let (l, r) = if o.swap_eyes { (right, &frame.top) } else { (&frame.top, right) };
+            // Each eye's image moves outwards by the depth shift; the edge
+            // column repeats where it runs out.
+            let max_x = c.w as i32 - 1;
+            let d = o.depth_shift;
+            let left = |x: usize, y: usize| px(l, c.x + (x as i32 + d).clamp(0, max_x) as usize, c.y + y);
+            let right = |x: usize, y: usize| px(r, c.x + (x as i32 - d).clamp(0, max_x) as usize, c.y + y);
+            Some(if o.mode_3d == Mode3d::SideBySide {
+                build(c.w * 2, c.h, o.top_rotation, |x, y| fix(if x < c.w { left(x, y) } else { right(x - c.w, y) }))
+            } else {
+                let m = o.anaglyph.matrices();
+                build(c.w, c.h, o.top_rotation, |x, y| anaglyph_px(&m, fix(left(x, y)), fix(right(x, y))))
             })
         }
-        _ => transform_plane(&frame.top, c, top_rotation),
+        Some(right) if o.swap_eyes => screen(right, c, o.top_rotation),
+        _ => screen(&frame.top, c, o.top_rotation),
     };
-    Screens { top, bottom: transform_plane(&frame.bottom, crop.bottom, bottom_rotation) }
+    Screens { top, bottom: screen(&frame.bottom, crop.bottom, o.bottom_rotation) }
 }
 
 #[cfg(test)]
@@ -254,33 +385,88 @@ mod tests {
         }
     }
 
+    fn opts(mode_3d: Mode3d, swap_eyes: bool) -> RenderOptions {
+        RenderOptions { mode_3d, swap_eyes, ..RenderOptions::default() }
+    }
+
     #[test]
     fn anaglyph_sends_left_eye_to_red_and_right_eye_to_cyan() {
-        assert_eq!(anaglyph_px([255; 3], [0; 3]), [255, 0, 0]);
-        assert_eq!(anaglyph_px([0; 3], [255; 3]), [0, 255, 255]);
-        let out = anaglyph_px([255, 0, 0], [0; 3]);
+        let m = Anaglyph::RedCyan.matrices();
+        assert_eq!(anaglyph_px(&m, [255; 3], [0; 3]), [255, 0, 0]);
+        assert_eq!(anaglyph_px(&m, [0; 3], [255; 3]), [0, 255, 255]);
+        let out = anaglyph_px(&m, [255, 0, 0], [0; 3]);
         assert!(out[0] > 100 && out[1] == 0 && out[2] == 0, "{out:?}");
+    }
+
+    #[test]
+    fn other_glasses_send_each_eye_through_its_lens() {
+        let grey = Anaglyph::RedCyanGrey.matrices();
+        assert_eq!(anaglyph_px(&grey, [255; 3], [0; 3]), [255, 0, 0]);
+        assert_eq!(anaglyph_px(&grey, [0; 3], [255; 3]), [0, 255, 255]);
+        // Green/magenta: left eye mostly green, right eye red and blue.
+        let gm = Anaglyph::GreenMagenta.matrices();
+        let l = anaglyph_px(&gm, [255; 3], [0; 3]);
+        let r = anaglyph_px(&gm, [0; 3], [255; 3]);
+        assert!(l[1] > 200 && l[0] == 0 && l[2] < 10, "{l:?}");
+        assert!(r[0] > 200 && r[2] > 200 && r[1] == 0, "{r:?}");
+        // Amber/blue: left eye red and green, right eye blue.
+        let ab = Anaglyph::AmberBlue.matrices();
+        let l = anaglyph_px(&ab, [255; 3], [0; 3]);
+        let r = anaglyph_px(&ab, [0; 3], [255; 3]);
+        assert!(l[0] > 200 && l[1] > 200 && l[2] < 10, "{l:?}");
+        assert!(r[2] > 200 && r[0] == 0 && r[1] < 20, "{r:?}");
     }
 
     #[test]
     fn modes_keep_expected_sizes() {
         let frame = frame_3d([10; 3], [20; 3]);
-        let top = render(&frame, &CROPS_3DS[0], 90, 0, Mode3d::Anaglyph, false).top.unwrap();
+        let o = RenderOptions { top_rotation: 90, ..opts(Mode3d::Anaglyph, false) };
+        let top = render(&frame, &CROPS_3DS[0], &o).top.unwrap();
         assert_eq!((top.width, top.height), (HEIGHT_3DS, TOP_WIDTH_3DS));
-        let sbs = render(&frame, &CROPS_3DS[0], 0, 0, Mode3d::SideBySide, false).top.unwrap();
+        let sbs = render(&frame, &CROPS_3DS[0], &opts(Mode3d::SideBySide, false)).top.unwrap();
         assert_eq!(sbs.width, TOP_WIDTH_3DS * 2);
     }
 
     #[test]
     fn swap_eyes_swaps_sides_and_colours() {
         let frame = frame_3d([255; 3], [0; 3]);
-        let sbs = render(&frame, &CROPS_3DS[0], 0, 0, Mode3d::SideBySide, true).top.unwrap();
+        let sbs = render(&frame, &CROPS_3DS[0], &opts(Mode3d::SideBySide, true)).top.unwrap();
         assert_eq!(px(&sbs, 0, 0), [0; 3]);
         assert_eq!(px(&sbs, TOP_WIDTH_3DS, 0), [255; 3]);
-        let ana = render(&frame, &CROPS_3DS[0], 0, 0, Mode3d::Anaglyph, true).top.unwrap();
+        let ana = render(&frame, &CROPS_3DS[0], &opts(Mode3d::Anaglyph, true)).top.unwrap();
         assert_eq!(px(&ana, 0, 0), [0, 255, 255]);
-        let left = render(&frame, &CROPS_3DS[0], 0, 0, Mode3d::LeftEye, true).top.unwrap();
+        let left = render(&frame, &CROPS_3DS[0], &opts(Mode3d::LeftEye, true)).top.unwrap();
         assert_eq!(px(&left, 5, 5), [0; 3]);
+    }
+
+    #[test]
+    fn depth_shift_moves_eyes_apart() {
+        // A one-pixel white column at x = 10 in both eyes.
+        let mut frame = frame_3d([0; 3], [0; 3]);
+        for plane in [&mut frame.top, frame.top_right.as_mut().unwrap()] {
+            for y in 0..HEIGHT_3DS {
+                let i = (y * TOP_WIDTH_3DS + 10) * 3;
+                plane.rgb[i..i + 3].copy_from_slice(&[255; 3]);
+            }
+        }
+        let o = RenderOptions { depth_shift: 2, ..opts(Mode3d::SideBySide, false) };
+        let sbs = render(&frame, &CROPS_3DS[0], &o).top.unwrap();
+        // Left eye's column moves left, right eye's moves right.
+        assert_eq!(px(&sbs, 8, 0), [255; 3]);
+        assert_eq!(px(&sbs, TOP_WIDTH_3DS + 12, 0), [255; 3]);
+        assert_eq!(px(&sbs, 10, 0), [0; 3]);
+    }
+
+    #[test]
+    fn gba_correction_keeps_white_and_desaturates() {
+        let t = gba_tables();
+        assert_eq!(gba_px(t, [255; 3]), [255; 3]);
+        assert_eq!(gba_px(t, [0; 3]), [0; 3]);
+        let red = gba_px(t, [255, 0, 0]);
+        assert!(red[0] > 200 && red[1] > 50 && red[2] > 80, "{red:?}");
+        let frame = frame_3d([255, 0, 0], [0; 3]);
+        let o = RenderOptions { color: ColorCorrection::Gba, ..RenderOptions::default() };
+        assert_eq!(px(render(&frame, &CROPS_3DS[0], &o).top.as_ref().unwrap(), 0, 0), red);
     }
 
     /// The fused pass gives the same pixels as cropping, then rotating, step by step.

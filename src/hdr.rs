@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_L
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F12};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -40,6 +40,8 @@ pub enum HdrEvent {
     Closed,
     /// F12 in the HDR window.
     Screenshot,
+    /// A typed key (letters, digits, Tab), for the capture shortcuts.
+    Key(String),
     Error(String),
 }
 
@@ -142,6 +144,12 @@ pub fn client_origin(hwnd: isize) -> (i32, i32) {
 }
 
 /// HDR state of the display showing the point (x, y), in desktop pixels.
+/// Whether a desktop point is on a connected monitor (a saved window
+/// position may be on a monitor that has since been unplugged).
+pub fn on_a_monitor(x: i32, y: i32) -> bool {
+    !unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }.is_invalid()
+}
+
 pub fn display_at(x: i32, y: i32) -> Option<DisplayInfo> {
     let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
     display_for_monitor(monitor)
@@ -224,6 +232,7 @@ pub fn filter_mean(style: i32, edge: f32, cell: f32) -> f32 {
 struct WindowEvents {
     open_menu: bool,
     screenshot: bool,
+    keys: Vec<char>,
     closed: bool,
     resized: bool,
 }
@@ -246,6 +255,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // and would see a key that is still held as a second Esc press.
         WM_KEYUP if wparam.0 as u16 == VK_ESCAPE.0 => {
             note(|e| e.open_menu = true);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(c) = char::from_u32(wparam.0 as u32).filter(|c| *c == '\t' || !c.is_control()) {
+                WINDOW_EVENTS.with(|e| e.borrow_mut().keys.push(c));
+            }
             LRESULT(0)
         }
         WM_KEYUP if wparam.0 as u16 == VK_F12.0 => {
@@ -325,6 +340,9 @@ fn run(rx: Receiver<Command>, events: &dyn Fn(HdrEvent), refresh_hz: &AtomicU32)
         }
         if window_events.screenshot {
             events(HdrEvent::Screenshot);
+        }
+        for c in window_events.keys {
+            events(HdrEvent::Key(c.to_string()));
         }
         if window_events.closed {
             events(HdrEvent::Closed);

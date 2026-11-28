@@ -22,7 +22,7 @@ use slint::{CloseRequestResponse, ComponentHandle, Image, ModelRc, SharedString,
 use audio::AudioOutput;
 use capture::frame::Frame;
 use capture::{CaptureManager, DeviceInfo, Event};
-use settings::{NUM_PROFILES, Settings};
+use settings::{NUM_PROFILES, Settings, WindowGeometry};
 
 slint::include_modules!();
 
@@ -59,6 +59,8 @@ struct App {
     pinned_device: Option<String>,
     /// Settings are written once changes settle, not on every slider step.
     save_timer: slint::Timer,
+    /// Bad transfers since connecting, for the stats overlay.
+    bad_total: Cell<u32>,
 }
 
 thread_local! {
@@ -100,6 +102,11 @@ impl App {
         ui.set_enable_3d(s.enable_3d);
         ui.set_mode_3d(s.mode_3d.clamp(0, 2));
         ui.set_swap_eyes(s.swap_eyes);
+        ui.set_anaglyph_style(s.anaglyph_style.clamp(0, 3));
+        ui.set_depth_shift(s.depth_shift.clamp(-MAX_DEPTH, MAX_DEPTH) as f32);
+        ui.set_color_correction(s.color_correction.clamp(0, 1));
+        ui.set_show_stats(s.show_stats);
+        ui.set_audio_delay(s.audio_delay_ms.clamp(0, audio::MAX_DELAY_MS) as f32);
         ui.set_split_windows(s.split_windows);
         ui.set_auto_connect(s.auto_connect);
         ui.set_theme(s.theme);
@@ -140,6 +147,11 @@ impl App {
         s.enable_3d = ui.get_enable_3d();
         s.mode_3d = ui.get_mode_3d();
         s.swap_eyes = ui.get_swap_eyes();
+        s.anaglyph_style = ui.get_anaglyph_style();
+        s.depth_shift = ui.get_depth_shift().round() as i32;
+        s.color_correction = ui.get_color_correction();
+        s.show_stats = ui.get_show_stats();
+        s.audio_delay_ms = ui.get_audio_delay().round() as i32;
         s.split_windows = ui.get_split_windows();
         s.auto_connect = ui.get_auto_connect();
         s.theme = ui.get_theme();
@@ -171,6 +183,10 @@ impl App {
             let audio = self.audio.borrow();
             audio.settings.set_volume(s.volume as f32 / 100.0);
             audio.settings.set_muted(s.muted);
+            audio.queue.set_delay_ms(s.audio_delay_ms);
+        }
+        if s.show_stats != previous.show_stats {
+            self.refresh_stats(0, 0);
         }
         if s.audio_device != previous.audio_device {
             self.open_audio();
@@ -325,6 +341,9 @@ impl App {
                 self.ui.invoke_settings_changed();
             }
             hdr::HdrEvent::Screenshot => self.take_screenshot(),
+            hdr::HdrEvent::Key(text) => {
+                self.ui.invoke_hotkey(text.into());
+            }
             hdr::HdrEvent::Error(e) => self.toast(&e),
         }
     }
@@ -409,7 +428,7 @@ impl App {
         let s = self.settings.borrow();
         let crop_index = if frame.is_3ds { s.crop_3ds } else { s.crop_ds };
         let crop = view::crop_for(frame.is_3ds, s.game_crops, crop_index);
-        Some(view::render(frame, crop, s.top_rotation, s.bottom_rotation, view::Mode3d::from_i32(s.mode_3d), s.swap_eyes))
+        Some(view::render(frame, crop, &view::RenderOptions::from_settings(&s)))
     }
 
     /// Save the shown screens as PNGs (F12 or the Screenshot button).
@@ -418,9 +437,69 @@ impl App {
             self.toast("Nothing to capture yet");
             return;
         };
-        match screenshot::save(screens.top.as_ref(), screens.bottom.as_ref()) {
-            Ok(dir) => self.toast(&format!("Screenshot saved to {}", dir.display())),
-            Err(e) => self.toast(&format!("Could not save screenshot: {e}")),
+        let dir = match screenshot::save(screens.top.as_ref(), screens.bottom.as_ref()) {
+            Ok(dir) => dir,
+            Err(e) => return self.toast(&format!("Could not save screenshot: {e}")),
+        };
+        #[cfg(windows)]
+        if let Some(image) = screenshot::stacked(screens.top.as_ref(), screens.bottom.as_ref()) {
+            if let Err(e) = screenshot::copy_to_clipboard(&image) {
+                return self.toast(&format!("Screenshot saved to {}, but not copied: {e}", dir.display()));
+            }
+            return self.toast(&format!("Screenshot saved to {} and copied", dir.display()));
+        }
+        self.toast(&format!("Screenshot saved to {}", dir.display()));
+    }
+
+    /// Text for the stats overlay, from the last second's counts.
+    fn refresh_stats(&self, captured: u32, bad: u32) {
+        if !self.settings.borrow().show_stats {
+            return;
+        }
+        let connected = self.connected.borrow();
+        let Some(info) = connected.as_ref() else {
+            self.ui.set_stats(SharedString::new());
+            return;
+        };
+        let mode = match self.last_frame.borrow().as_ref() {
+            Some(f) if f.top_right.is_some() => "3D",
+            Some(_) => "2D",
+            None => "no frames",
+        };
+        let link = if info.superspeed { "USB 3" } else { "USB 2" };
+        let text = format!(
+            "Capture {captured} fps · Shown {} fps · Bad transfers {bad}/s ({} total)\n{} · {mode} · {link} · {}",
+            self.ui.get_fps(),
+            self.bad_total.get(),
+            info.display_name(),
+            info.driver.label(),
+        );
+        self.ui.set_stats(text.into());
+    }
+
+    /// Remember where the windows are, for the next launch. Called before
+    /// they close (afterwards their position is no longer reliable).
+    fn remember_geometry(&self) {
+        if self.kiosk {
+            return;
+        }
+        fn geometry(window: &slint::Window, previous: Option<WindowGeometry>) -> Option<WindowGeometry> {
+            if window.is_fullscreen() || window.is_minimized() {
+                return previous;
+            }
+            if window.is_maximized() {
+                // Keep the normal size to go back to, and reopen maximized.
+                return previous.map(|g| WindowGeometry { maximized: true, ..g });
+            }
+            let (pos, size) = (window.position(), window.size());
+            Some(WindowGeometry { x: pos.x, y: pos.y, width: size.width, height: size.height, maximized: false })
+        }
+        let mut s = self.settings.borrow_mut();
+        s.window = geometry(self.ui.window(), s.window);
+        if let Some(bottom) = &self.bottom {
+            if s.split_windows && bottom.window().is_visible() {
+                s.bottom_window = geometry(bottom.window(), s.bottom_window);
+            }
         }
     }
 
@@ -484,6 +563,7 @@ impl App {
                 ui.set_device_driver(info.driver.label().into());
                 ui.set_status_message(SharedString::new());
                 ui.set_menu_open(false);
+                self.bad_total.set(0);
                 ui.set_page(SharedString::new());
                 self.connected.replace(Some(info));
                 self.refresh_crops();
@@ -571,6 +651,41 @@ fn install_frame_hook(window: &slint::Window, bottom: bool, set_black: impl Fn(b
         .is_ok()
 }
 
+/// Depth slider range on the 3D page, in source pixels.
+const MAX_DEPTH: i32 = 10;
+
+/// Put the windows back where they were last time, if that is still on a
+/// connected monitor.
+fn restore_geometry(app: &App) {
+    if app.kiosk {
+        return;
+    }
+    let visible = |g: &WindowGeometry| {
+        #[cfg(windows)]
+        {
+            // Somewhere along the title bar must be on a monitor.
+            let y = g.y + 16;
+            [g.x + 40, g.x + g.width as i32 / 2, g.x + g.width as i32 - 40].into_iter().any(|x| hdr::on_a_monitor(x, y))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = g;
+            true
+        }
+    };
+    let s = app.settings.borrow();
+    let place = |window: &slint::Window, g: Option<WindowGeometry>| {
+        if let Some(g) = g.filter(|g| g.width >= 200 && g.height >= 150 && visible(g)) {
+            window.set_size(slint::PhysicalSize::new(g.width, g.height));
+            window.set_position(slint::PhysicalPosition::new(g.x, g.y));
+        }
+    };
+    place(app.ui.window(), s.window);
+    if let Some(bottom) = &app.bottom {
+        place(bottom.window(), s.bottom_window);
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     // Kiosk mode: fullscreen on a single output, power controls instead of Quit.
     let kiosk = std::env::args().any(|a| a == "--kiosk");
@@ -601,6 +716,7 @@ fn main() -> Result<(), slint::PlatformError> {
     capture.set_3d(settings.enable_3d);
     audio.settings.set_volume(settings.volume as f32 / 100.0);
     audio.settings.set_muted(settings.muted);
+    audio.queue.set_delay_ms(settings.audio_delay_ms);
 
     let app = Rc::new(App {
         ui: ui.clone_strong(),
@@ -626,6 +742,7 @@ fn main() -> Result<(), slint::PlatformError> {
         bfi_supported: Cell::new(false),
         pinned_device,
         save_timer: slint::Timer::default(),
+        bad_total: Cell::new(0),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
 
@@ -709,8 +826,13 @@ fn main() -> Result<(), slint::PlatformError> {
         })
     });
 
-    let load_settings = |new: Settings, message: String| {
+    let load_settings = |mut new: Settings, message: String| {
         with_app(|app| {
+            // Where the windows are is not part of a profile or a reset.
+            {
+                let current = app.settings.borrow();
+                (new.window, new.bottom_window, new.fullscreen) = (current.window, current.bottom_window, current.fullscreen);
+            }
             let previous = app.settings.replace(new);
             app.push_settings_to_ui();
             app.apply_settings(&previous);
@@ -737,8 +859,10 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.on_screenshot(|| with_app(|app| app.take_screenshot()));
+    ui.on_notify(|message| with_app(|app| app.toast(&message)));
 
     ui.on_quit(|| {
+        with_app(|app| app.remember_geometry());
         let _ = slint::quit_event_loop();
     });
 
@@ -753,6 +877,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.window().on_close_requested(|| {
+        with_app(|app| app.remember_geometry());
         let _ = slint::quit_event_loop();
         CloseRequestResponse::HideWindow
     });
@@ -760,6 +885,7 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Some(bottom) = &bottom {
         bottom.window().on_close_requested(|| {
             with_app(|app| {
+                app.remember_geometry();
                 app.ui.set_split_windows(false);
                 app.ui.invoke_settings_changed();
             });
@@ -768,7 +894,6 @@ fn main() -> Result<(), slint::PlatformError> {
 
         let f11 = SharedString::from(slint::platform::Key::F11);
         let escape = SharedString::from(slint::platform::Key::Escape);
-        let f12 = SharedString::from(slint::platform::Key::F12);
         bottom.on_key(move |text| {
             with_app(|app| {
                 if text == f11 {
@@ -776,11 +901,12 @@ fn main() -> Result<(), slint::PlatformError> {
                         let window = bottom.window();
                         window.set_fullscreen(!window.is_fullscreen());
                     }
-                } else if text == f12 {
-                    app.take_screenshot();
                 } else if text == escape {
                     app.ui.set_menu_open(true);
                     let _ = app.ui.show();
+                } else {
+                    // Same shortcuts as the main window (F12, 1-4, Tab…).
+                    app.ui.invoke_hotkey(text);
                 }
             })
         });
@@ -792,6 +918,9 @@ fn main() -> Result<(), slint::PlatformError> {
         with_app(|app| {
             app.ui.set_clock(chrono::Local::now().format("%H:%M").to_string().into());
             app.ui.set_fps(app.frame_count.replace(0));
+            let (captured, bad) = app.capture.take_stats();
+            app.bad_total.set(app.bad_total.get() + bad);
+            app.refresh_stats(captured, bad);
             app.refresh_bfi_status();
         })
     };
@@ -811,7 +940,11 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    restore_geometry(&app);
     ui.show()?;
+    if !kiosk && app.settings.borrow().window.is_some_and(|g| g.maximized) {
+        ui.window().set_maximized(true);
+    }
     app.update_split_window();
     if kiosk || app.settings.borrow().fullscreen {
         ui.window().set_fullscreen(true);

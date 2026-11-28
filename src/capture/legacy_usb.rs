@@ -177,7 +177,10 @@ impl LegacySession {
 impl Session for LegacySession {
     fn run(&mut self, out: &Output) -> Result<(), String> {
         while out.keep_running() {
-            let ReadResult::Frame(data) = self.read_frame()? else { continue };
+            let ReadResult::Frame(data) = self.read_frame()? else {
+                out.bad_frame();
+                continue;
+            };
             if self.desc.board == BoardKind::Old3ds {
                 let audio = frame::audio_after_video(&data, VIDEO_SIZE_3DS_2D, O3DS_SAMPLES_IN);
                 out.push(frame::old_3ds(&data), &audio);

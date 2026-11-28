@@ -6,6 +6,17 @@ use serde::{Deserialize, Serialize};
 
 pub const NUM_PROFILES: usize = 4;
 
+/// A window's last size and position, in physical pixels. The position
+/// includes the window frame; the size is the inside of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -32,6 +43,21 @@ pub struct Settings {
     pub mode_3d: i32,
     /// Use the right eye as the left (cyan/red glasses, or right-eye-first displays).
     pub swap_eyes: bool,
+    /// Glasses colours for the anaglyph mode: 0 red/cyan, 1 red/cyan grey,
+    /// 2 green/magenta, 3 amber/blue.
+    pub anaglyph_style: i32,
+    /// Moves the two eye images apart (positive, further away) or together
+    /// (negative), in source pixels.
+    pub depth_shift: i32,
+    /// 0 off, 1 GBA screen colours.
+    pub color_correction: i32,
+    /// fps / bad transfers / capture mode overlay over the game.
+    pub show_stats: bool,
+    /// Sound delay in milliseconds, to match a display that adds video lag.
+    pub audio_delay_ms: i32,
+    /// Last size and position of the main and split bottom windows.
+    pub window: Option<WindowGeometry>,
+    pub bottom_window: Option<WindowGeometry>,
     pub fullscreen: bool,
     pub split_windows: bool,
     pub auto_connect: bool,
@@ -73,6 +99,13 @@ impl Default for Settings {
             enable_3d: false,
             mode_3d: 0,
             swap_eyes: false,
+            anaglyph_style: 0,
+            depth_shift: 0,
+            color_correction: 0,
+            show_stats: false,
+            audio_delay_ms: 0,
+            window: None,
+            bottom_window: None,
             fullscreen: false,
             split_windows: false,
             auto_connect: true,

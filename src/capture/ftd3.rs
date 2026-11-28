@@ -273,6 +273,7 @@ fn output_buffer(out: &Output, data: &[u8], mut is_3d: bool) {
     }
     // Some games (Kirby Planet Robobot, M&L: Dream Team) produce bad frames.
     if read > capture_size(is_3d) - ERROR_BUFFER || read < video_in_size(is_3d) {
+        out.bad_frame();
         return;
     }
     let video_size = video_in_size(is_3d);

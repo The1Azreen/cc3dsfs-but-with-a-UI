@@ -223,6 +223,13 @@ export component AppWindow inherits Window {
     in-out property <bool> enable-3d;
     in-out property <int> mode-3d;
     in-out property <bool> swap-eyes;
+    in-out property <int> anaglyph-style;
+    in-out property <float> depth-shift;
+    in-out property <int> color-correction;
+    in-out property <bool> show-stats;
+    in-out property <float> audio-delay;
+    // Stats overlay text, set from Rust once a second while shown.
+    in property <string> stats;
     in-out property <bool> fullscreen;
     in-out property <bool> split-windows;
     in-out property <bool> auto-connect: true;
@@ -264,6 +271,8 @@ export component AppWindow inherits Window {
     callback disconnect();
     callback toggle-fullscreen();
     callback screenshot();
+    // Shows a short message (the Rust toast).
+    callback notify(string);
     callback save-profile(int);
     callback load-profile(int);
     callback reset-settings();
@@ -274,7 +283,12 @@ export component AppWindow inherits Window {
     callback power(string);
 
     out property <[string]> layout-names: ["Top above bottom", "Bottom above top", "Side by side", "Side by side (bottom left)", "Top screen only", "Bottom screen only"];
-    out property <[string]> mode-3d-names: ["Left eye", "Side by side", "Red/cyan glasses"];
+    out property <[string]> mode-3d-names: ["Left eye", "Side by side", "3D glasses"];
+    out property <[string]> anaglyph-names: ["Red/cyan", "Red/cyan (grey)", "Green/magenta", "Amber/blue"];
+    // Lens colour for the left eye, per glasses style.
+    out property <[string]> anaglyph-lens: ["Red", "Red", "Green", "Amber"];
+    out property <[string]> anaglyph-other-lens: ["Cyan", "Cyan", "Magenta", "Blue"];
+    out property <[string]> color-correction-names: ["Off", "GBA screen"];
     out property <[string]> bfi-names: ["Off", "Auto", "1 black frame", "2 black frames", "3 black frames"];
 
     function changed() {
@@ -284,6 +298,63 @@ export component AppWindow inherits Window {
 
     function cycle(value: int, count: int, delta: int) -> int {
         return Math.mod(value + delta + count, count);
+    }
+
+    // Shortcuts while the game is shown. Also called from Rust for keys
+    // pressed in the split bottom window and the HDR window.
+    public function hotkey(text: string) -> bool {
+        if (text == Key.F12) {
+            root.screenshot();
+            return true;
+        }
+        if (root.show-menu) {
+            return false;
+        }
+        if (text.is-float() && text.to-float() >= 1 && text.to-float() <= 4 && text.character-count == 1) {
+            let slot = round(text.to-float()) - 1;
+            if (root.profile-exists[slot]) {
+                root.load-profile(slot);
+            } else {
+                root.notify("Profile " + text + " is empty");
+            }
+            return true;
+        }
+        if (text == Key.Tab || text == Key.Backtab) {
+            root.layout = root.cycle(root.layout, root.layout-names.length, text == Key.Tab ? 1 : -1);
+            root.changed();
+            root.notify("Layout: " + root.layout-names[root.layout]);
+            return true;
+        }
+        if (text == "d" || text == "D") {
+            root.mode-3d = root.cycle(root.mode-3d, root.mode-3d-names.length, 1);
+            root.changed();
+            root.notify("3D display: " + root.mode-3d-names[root.mode-3d] + (root.enable-3d || root.mode-3d == 0 ? "" : " (3D capture is off)"));
+            return true;
+        }
+        if (text == "f" || text == "F") {
+            root.filter-style = root.cycle(root.filter-style, FilterStyles.names.length, 1);
+            root.changed();
+            root.notify("Screen filter: " + FilterStyles.names[root.filter-style]);
+            return true;
+        }
+        if (text == "g" || text == "G") {
+            root.color-correction = root.cycle(root.color-correction, root.color-correction-names.length, 1);
+            root.changed();
+            root.notify("Colour correction: " + root.color-correction-names[root.color-correction]);
+            return true;
+        }
+        if (text == "s" || text == "S") {
+            root.show-stats = !root.show-stats;
+            root.changed();
+            return true;
+        }
+        if (text == "m" || text == "M") {
+            root.muted = !root.muted;
+            root.changed();
+            root.notify(root.muted ? "Muted" : "Sound on");
+            return true;
+        }
+        false
     }
 
     function rotation-name(deg: int) -> string {
@@ -310,13 +381,7 @@ export component AppWindow inherits Window {
                 root.toggle-fullscreen();
                 return accept;
             }
-            if (e.text == Key.F12) {
-                root.screenshot();
-                return accept;
-            }
-            if (e.text == "m" && !root.show-menu) {
-                root.muted = !root.muted;
-                root.changed();
+            if (root.hotkey(e.text)) {
                 return accept;
             }
             reject
@@ -340,6 +405,23 @@ export component AppWindow inherits Window {
             smoothing: root.smoothing;
             filter-style: root.filter-style;
             filter-strength: root.filter-strength / 100;
+        }
+
+        // Stats overlay (S while capturing).
+        if root.show-stats && root.connected && !root.show-menu && root.stats != "": Rectangle {
+            x: 12px;
+            y: 12px;
+            width: stats-text.preferred-width + 20px;
+            height: stats-text.preferred-height + 12px;
+            border-radius: 6px;
+            background: #000000b0;
+            stats-text := Text {
+                x: 10px;
+                y: 6px;
+                text: root.stats;
+                color: #ffffff;
+                font-size: 13px;
+            }
         }
 
         Rectangle {
@@ -767,6 +849,20 @@ export component AppWindow inherits Window {
                         checked <=> root.vsync;
                         toggled => { root.changed(); }
                     }
+                    StepperRow {
+                        label: "Colour correction";
+                        hint: root.color-correction == 1 ? "Softer colours like the GBA's screen, for GBA and Virtual Console games (G)" : "G while capturing";
+                        value: root.color-correction-names[root.color-correction];
+                        prev => { root.color-correction = root.cycle(root.color-correction, root.color-correction-names.length, -1); root.changed(); }
+                        next => { root.color-correction = root.cycle(root.color-correction, root.color-correction-names.length, 1); root.changed(); }
+                    }
+                    ToggleRow {
+                        label: "Stats overlay";
+                        hint: "Frame rates, bad transfers and the capture mode over the game (S)";
+                        alt: true;
+                        checked <=> root.show-stats;
+                        toggled => { root.changed(); }
+                    }
                 }
 
                 if root.page == "audio": Page {
@@ -788,8 +884,19 @@ export component AppWindow inherits Window {
                         checked <=> root.muted;
                         toggled => { root.changed(); }
                     }
+                    SliderRow {
+                        label: "Audio delay";
+                        hint: "Plays sound later, to match a TV or upscaler that adds video lag";
+                        minimum: 0;
+                        maximum: 300;
+                        step: 10;
+                        suffix: " ms";
+                        value <=> root.audio-delay;
+                        changed => { root.changed(); }
+                    }
                     StepperRow {
                         label: "Output device";
+                        alt: true;
                         value: root.audio-devices.length > 0 ? root.audio-devices[root.audio-device-index] : "Default";
                         prev => { root.audio-device-index = root.cycle(root.audio-device-index, root.audio-devices.length, -1); root.changed(); }
                         next => { root.audio-device-index = root.cycle(root.audio-device-index, root.audio-devices.length, 1); root.changed(); }
@@ -821,13 +928,31 @@ export component AppWindow inherits Window {
                         checked <=> root.swap-eyes;
                         toggled => { root.changed(); }
                     }
+                    if root.mode-3d == 2: StepperRow {
+                        label: "Glasses";
+                        hint: (root.swap-eyes ? root.anaglyph-other-lens : root.anaglyph-lens)[root.anaglyph-style] + " lens over the left eye";
+                        value: root.anaglyph-names[root.anaglyph-style];
+                        prev => { root.anaglyph-style = root.cycle(root.anaglyph-style, root.anaglyph-names.length, -1); root.changed(); }
+                        next => { root.anaglyph-style = root.cycle(root.anaglyph-style, root.anaglyph-names.length, 1); root.changed(); }
+                    }
+                    if root.mode-3d != 0: SliderRow {
+                        label: "Depth";
+                        hint: "Moves the two eye images apart (further away) or together (closer). 0 is as captured";
+                        alt: true;
+                        minimum: -10;
+                        maximum: 10;
+                        step: 1;
+                        suffix: " px";
+                        value <=> root.depth-shift;
+                        changed => { root.changed(); }
+                    }
                     if root.mode-3d != 0 && !root.enable-3d: Row {
                         label: "3D capture is off";
                         hint: "Turn on \"Capture in 3D\" to see this mode";
                     }
                     if root.mode-3d == 2 && root.enable-3d: Row {
-                        label: "Red/cyan glasses";
-                        hint: root.swap-eyes ? "Red lens over the right eye. Turn the console's 3D slider up." : "Red lens over the left eye. Turn the console's 3D slider up.";
+                        label: "Tip";
+                        hint: "Turn the console's 3D slider up. D while capturing switches the 3D display";
                     }
                 }
 
@@ -952,7 +1077,7 @@ export component AppWindow inherits Window {
                     }
                     Row {
                         label: "Shortcuts";
-                        hint: "Esc: HOME Menu · F11: fullscreen · F12: screenshot · M: mute · right click: menu";
+                        hint: "Esc: HOME Menu · F11: fullscreen · F12: screenshot · 1-4: load profile · Tab: layout · D: 3D display · F: filter · G: colour · S: stats · M: mute · right click: menu";
                     }
                     Row {
                         label: "About";
