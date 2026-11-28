@@ -1,6 +1,6 @@
 import { AboutSlint } from "std-widgets.slint";
 import { PixelFilter, FilterStyles } from "filter.slint";
-import { Theme, Stripes, GlossBar, Icon, Icons, Tile, Pill, Row, StepperRow, ToggleRow, SliderRow } from "theme.slint";
+import { Theme, Stripes, GlossBar, Icon, Icons, Tile, Pill, Row, StepperRow, ToggleRow, SliderRow, Nav } from "theme.slint";
 
 export { Theme }
 
@@ -155,7 +155,17 @@ component Page inherits Rectangle {
             background: Theme.accent;
         }
     }
-    Flickable {
+    // Keep the focused row in view while moving with the keyboard or a controller.
+    property <int> nav-serial: Nav.serial;
+    changed nav-serial => {
+        let top = Nav.focus-y - flick.absolute-position.y;
+        if (top < 0) {
+            flick.content-y = min(0, flick.content-y - top);
+        } else if (top + Nav.focus-h > flick.height) {
+            flick.content-y = max(flick.height - flick.content-height, flick.content-y - (top + Nav.focus-h - flick.height));
+        }
+    }
+    flick := Flickable {
         y: 48px;
         height: parent.height - 48px - 62px;
         content-height: list.preferred-height;
@@ -170,6 +180,7 @@ component Page inherits Rectangle {
             x: 14px;
             badge: "B";
             text: "Back";
+            scroll-on-focus: false;
             clicked => { root.back(); }
         }
     }
@@ -215,6 +226,14 @@ export component AppWindow inherits Window {
     in-out property <bool> smoothing;
     in-out property <int> top-rotation;
     in-out property <int> bottom-rotation;
+    // Tate mode: 0 off, 1 turned right, 2 turned left.
+    in-out property <int> tate;
+    // What the screens are drawn with after tate mode turns the layout (set from Rust).
+    in property <int> view-arrangement;
+    in property <float> view-offset: 0.5;
+    // Set once arrows, Tab or a controller are used in the menu: from then on,
+    // opening a page or the menu puts the focus on its first item.
+    in-out property <bool> nav-used;
     in-out property <int> crop-index;
     in-out property <bool> game-crops;
     in-out property <float> volume: 100;
@@ -254,6 +273,30 @@ export component AppWindow inherits Window {
     property <bool> show-menu: menu-open || !connected;
     changed show-menu => {
         root.menu-visibility-changed(root.show-menu);
+        root.refocus();
+    }
+    changed page => {
+        root.refocus();
+    }
+
+    // The focus goes back to the window (where the shortcuts are), and in
+    // keyboard / controller use on to the first item of what is now shown.
+    function refocus() {
+        keys.focus();
+        if (root.show-menu && root.nav-used) {
+            root.nav-move(1);
+        }
+    }
+
+    // Start / HOME on a controller: open the HOME Menu, or close it and
+    // go back to the game.
+    public function menu-button() {
+        if (root.show-menu && root.connected) {
+            root.page = "";
+            root.menu-open = false;
+        } else {
+            root.menu-open = true;
+        }
     }
     property <bool> show-home-hint;
     // Pages that change what the screens look like are shown next to the live capture.
@@ -273,6 +316,9 @@ export component AppWindow inherits Window {
     callback screenshot();
     // Shows a short message (the Rust toast).
     callback notify(string);
+    // Move the keyboard focus to the next (1) or previous (-1) item. Rust
+    // sends Tab / Shift+Tab, which Slint moves the focus with.
+    callback nav-move(int);
     callback save-profile(int);
     callback load-profile(int);
     callback reset-settings();
@@ -289,6 +335,7 @@ export component AppWindow inherits Window {
     out property <[string]> anaglyph-lens: ["Red", "Red", "Green", "Amber"];
     out property <[string]> anaglyph-other-lens: ["Cyan", "Cyan", "Magenta", "Blue"];
     out property <[string]> color-correction-names: ["Off", "GBA screen"];
+    out property <[string]> tate-names: ["Off", "Turned right", "Turned left"];
     out property <[string]> bfi-names: ["Off", "Auto", "1 black frame", "2 black frames", "3 black frames"];
 
     function changed() {
@@ -343,6 +390,12 @@ export component AppWindow inherits Window {
             root.notify("Colour correction: " + root.color-correction-names[root.color-correction]);
             return true;
         }
+        if (text == "t" || text == "T") {
+            root.tate = root.cycle(root.tate, root.tate-names.length, 1);
+            root.changed();
+            root.notify("Tate mode: " + root.tate-names[root.tate]);
+            return true;
+        }
         if (text == "s" || text == "S") {
             root.show-stats = !root.show-stats;
             root.changed();
@@ -368,7 +421,24 @@ export component AppWindow inherits Window {
     forward-focus: keys;
 
     keys := FocusScope {
+        // The focus only lands here on purpose (refocus), never by tabbing.
+        focus-on-tab-navigation: false;
         key-pressed(e) => {
+            if (root.show-menu) {
+                if (e.text == Key.UpArrow || e.text == Key.LeftArrow) {
+                    root.nav-used = true;
+                    root.nav-move(-1);
+                    return accept;
+                }
+                if (e.text == Key.DownArrow || e.text == Key.RightArrow) {
+                    root.nav-used = true;
+                    root.nav-move(1);
+                    return accept;
+                }
+                if (e.text == Key.Tab || e.text == Key.Backtab) {
+                    root.nav-used = true;
+                }
+            }
             if (e.text == Key.Escape) {
                 if (root.page != "") {
                     root.page = "";
@@ -397,9 +467,9 @@ export component AppWindow inherits Window {
             bottom-image: root.bottom-image;
             show-top: root.layout != 5;
             show-bottom: root.layout != 4 && !root.split-windows;
-            arrangement: root.layout >= 4 ? 0 : root.layout;
+            arrangement: root.view-arrangement;
             bottom-scale: root.bottom-scale;
-            offset: root.screen-offset;
+            offset: root.view-offset;
             separator: root.separator;
             integer-scaling: root.integer-scaling;
             smoothing: root.smoothing;
@@ -578,6 +648,7 @@ export component AppWindow inherits Window {
                             label: tile.label;
                             glyph: tile.glyph;
                             active: root.page == tile.page;
+                            nav-enabled: root.page == "";
                             clicked => {
                                 if (tile.page == "!fullscreen") {
                                     root.toggle-fullscreen();
@@ -600,6 +671,7 @@ export component AppWindow inherits Window {
                     Pill {
                         text: root.kiosk ? "Power" : "Quit";
                         icon: Icons.power;
+                        nav-enabled: root.page == "";
                         clicked => {
                             if (root.kiosk) {
                                 root.page = "power";
@@ -611,11 +683,13 @@ export component AppWindow inherits Window {
                     Rectangle { horizontal-stretch: 1; }
                     if root.connected: Pill {
                         text: "Screenshot";
+                        nav-enabled: root.page == "";
                         clicked => { root.screenshot(); }
                     }
                     Pill {
                         text: root.connected ? "Resume" : "Connect";
                         primary: true;
+                        nav-enabled: root.page == "";
                         enabled: root.connected || root.devices.length > 0;
                         clicked => {
                             if (root.connected) {
@@ -712,6 +786,16 @@ export component AppWindow inherits Window {
                         value: root.layout-names[root.layout];
                         prev => { root.layout = root.cycle(root.layout, 6, -1); root.changed(); }
                         next => { root.layout = root.cycle(root.layout, 6, 1); root.changed(); }
+                    }
+                    StepperRow {
+                        label: "Tate mode";
+                        hint: root.tate == 0
+                            ? "Turns the whole console: for a monitor on its side, or games held sideways (T)"
+                            : "Layout and offset are as seen with your head turned the same way (T)";
+                        alt: true;
+                        value: root.tate-names[root.tate];
+                        prev => { root.tate = root.cycle(root.tate, root.tate-names.length, -1); root.changed(); }
+                        next => { root.tate = root.cycle(root.tate, root.tate-names.length, 1); root.changed(); }
                     }
                     SliderRow {
                         label: "Bottom screen size";
@@ -1076,8 +1160,13 @@ export component AppWindow inherits Window {
                         alt: true;
                     }
                     Row {
+                        label: "Controller";
+                        hint: "D-pad / stick: move · A: select · B: back · Start or HOME: menu · Select: screenshot · LB / RB: layout";
+                        alt: true;
+                    }
+                    Row {
                         label: "Shortcuts";
-                        hint: "Esc: HOME Menu · F11: fullscreen · F12: screenshot · 1-4: load profile · Tab: layout · D: 3D display · F: filter · G: colour · S: stats · M: mute · right click: menu";
+                        hint: "Esc: HOME Menu · F11: fullscreen · F12: screenshot · 1-4: load profile · Tab: layout · T: tate · D: 3D display · F: filter · G: colour · S: stats · M: mute · right click: menu";
                     }
                     Row {
                         label: "About";

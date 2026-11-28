@@ -27,6 +27,7 @@ fn write_png(path: &Path, plane: &Plane) -> Result<(), String> {
 }
 
 /// The shown screens in one image: top above bottom, each centred, on black.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn stacked(top: Option<&Plane>, bottom: Option<&Plane>) -> Option<Plane> {
     let planes: Vec<&Plane> = [top, bottom].into_iter().flatten().collect();
     let width = planes.iter().map(|p| p.width).max()?;

@@ -311,8 +311,8 @@ pub struct RenderOptions {
 impl RenderOptions {
     pub fn from_settings(s: &crate::settings::Settings) -> Self {
         Self {
-            top_rotation: s.top_rotation,
-            bottom_rotation: s.bottom_rotation,
+            top_rotation: s.top_rotation + crate::layout::tate_degrees(s),
+            bottom_rotation: s.bottom_rotation + crate::layout::tate_degrees(s),
             mode_3d: Mode3d::from_i32(s.mode_3d),
             swap_eyes: s.swap_eyes,
             anaglyph: Anaglyph::from_i32(s.anaglyph_style),

@@ -32,6 +32,10 @@ pub struct Settings {
     pub smoothing: bool,
     pub top_rotation: i32,
     pub bottom_rotation: i32,
+    /// Tate mode: turns the whole console view (both screens and the layout)
+    /// for a monitor on its side or a game held sideways.
+    /// 0 off, 1 turned right (90° clockwise), 2 turned left.
+    pub tate: i32,
     pub crop_3ds: i32,
     pub crop_ds: i32,
     pub game_crops: bool,
@@ -90,6 +94,7 @@ impl Default for Settings {
             smoothing: false,
             top_rotation: 0,
             bottom_rotation: 0,
+            tate: 0,
             crop_3ds: 0,
             crop_ds: 0,
             game_crops: false,

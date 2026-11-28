@@ -87,13 +87,29 @@ export global Icons {
     out property <string> home: "M3 11 L12 3 L21 11 M6 9 L6 21 L18 21 L18 9";
 }
 
+// Keyboard and controller navigation. Arrows (and the D-pad) move the focus
+// with Tab / Shift+Tab; the focused item reports where it is so its list
+// can scroll it into view.
+export global Nav {
+    in-out property <length> focus-y;
+    in-out property <length> focus-h;
+    in-out property <int> serial;
+}
+
+// The ring drawn around the focused item.
+component FocusRing inherits Rectangle {
+    border-width: 3px;
+    border-color: Theme.accent;
+}
+
 // HOME-Menu style application tile.
 export component Tile inherits Rectangle {
     in property <string> label;
     in property <string> glyph;
     in property <bool> active;
+    // False while a page covers the HOME Menu, so focus stays on the page.
+    in property <bool> nav-enabled: true;
     callback clicked;
-
     width: 108px;
     height: 128px;
 
@@ -136,6 +152,26 @@ export component Tile inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+    nav := FocusScope {
+        width: 0;
+        height: 0;
+        enabled: root.nav-enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    if nav.has-focus: FocusRing {
+        x: tile.x - 5px;
+        y: tile.y - 5px;
+        width: tile.width + 10px;
+        height: tile.height + 10px;
+        border-radius: tile.border-radius + 5px;
+    }
 }
 
 // Rounded pill button, e.g. the "B Back" button of System Settings.
@@ -146,8 +182,11 @@ export component Pill inherits Rectangle {
     in property <string> icon;
     in property <bool> primary;
     in property <bool> enabled: true;
+    // False while hidden behind a page, so focus stays on the page.
+    in property <bool> nav-enabled: true;
+    // Report the position when focused, so a page scrolls to it.
+    in property <bool> scroll-on-focus: true;
     callback clicked;
-
     height: 38px;
     width: max(96px, content.preferred-width);
     border-radius: self.height / 2;
@@ -199,8 +238,34 @@ export component Pill inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+    nav := FocusScope {
+        width: 0;
+        height: 0;
+        enabled: root.enabled && root.nav-enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        focus-gained => {
+            if (root.scroll-on-focus) {
+                Nav.focus-y = root.absolute-position.y;
+                Nav.focus-h = root.height;
+                Nav.serial += 1;
+            }
+        }
+    }
+    if nav.has-focus: FocusRing {
+        x: -4px;
+        y: -4px;
+        width: root.width + 8px;
+        height: root.height + 8px;
+        border-radius: root.border-radius + 4px;
+    }
 }
-
 // Round arrow button used by steppers.
 component ArrowButton inherits Rectangle {
     in property <bool> left;
@@ -243,7 +308,12 @@ export component Row inherits Rectangle {
     out property <length> control-y: stacked ? text-h - 12px : 0;
     out property <length> control-w: stacked ? root.width - 28px : root.width * 0.56 - 14px;
     out property <length> control-h: stacked ? 48px : text-h;
-
+    // Rows with a control take the keyboard / controller focus: Left and
+    // Right change the value, Return (A) toggles or steps it.
+    in property <bool> focusable;
+    callback nav-left;
+    callback nav-right;
+    callback nav-activate;
     height: stacked ? text-h + 36px : text-h;
     background: alt ? Theme.row-alt : Theme.row;
 
@@ -274,6 +344,39 @@ export component Row inherits Rectangle {
         background: #e0e0e0;
     }
     @children
+    nav := FocusScope {
+        width: 0;
+        height: 0;
+        enabled: root.focusable;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.LeftArrow) {
+                root.nav-left();
+                return accept;
+            }
+            if (e.text == Key.RightArrow) {
+                root.nav-right();
+                return accept;
+            }
+            if (e.text == Key.Return || e.text == " ") {
+                root.nav-activate();
+                return accept;
+            }
+            reject
+        }
+        focus-gained => {
+            Nav.focus-y = root.absolute-position.y;
+            Nav.focus-h = root.height;
+            Nav.serial += 1;
+        }
+    }
+    if nav.has-focus: FocusRing {
+        x: 2px;
+        y: 2px;
+        width: root.width - 4px;
+        height: root.height - 4px;
+        border-radius: 4px;
+    }
 }
 
 // "◀ value ▶" selector.
@@ -282,6 +385,10 @@ export component StepperRow inherits Row {
     callback prev;
     callback next;
     stack-when-narrow: true;
+    focusable: true;
+    nav-left => { root.prev(); }
+    nav-right => { root.next(); }
+    nav-activate => { root.next(); }
     HorizontalLayout {
         x: root.control-x;
         y: root.control-y;
@@ -321,6 +428,16 @@ export component ToggleRow inherits Row {
     in-out property <bool> checked;
     callback toggled;
     label-width: root.width - 150px;
+    focusable: true;
+    function set(on: bool) {
+        if (root.checked != on) {
+            root.checked = on;
+            root.toggled();
+        }
+    }
+    nav-left => { root.set(false); }
+    nav-right => { root.set(true); }
+    nav-activate => { root.set(!root.checked); }
     Rectangle {
         x: parent.width - self.width - 20px;
         width: 104px;
@@ -365,6 +482,16 @@ export component SliderRow inherits Row {
     in property <string> suffix;
     callback changed;
     stack-when-narrow: true;
+    focusable: true;
+    function nudge(steps: int) {
+        let v = max(root.minimum, min(root.maximum, round(root.value / root.step + steps) * root.step));
+        if (v != root.value) {
+            root.value = v;
+            root.changed();
+        }
+    }
+    nav-left => { root.nudge(-1); }
+    nav-right => { root.nudge(1); }
 
     property <length> track-x: root.control-x + 12px;
     property <length> track-w: root.control-w - 96px;

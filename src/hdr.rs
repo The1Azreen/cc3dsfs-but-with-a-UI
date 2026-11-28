@@ -19,7 +19,13 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_L
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint};
+use windows::Win32::Foundation::COLORREF;
+use windows::Win32::Graphics::Gdi::{
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_NOPREFIX, DeleteDC, DeleteObject, DrawTextW, FW_SEMIBOLD, GdiFlush, GetMonitorInfoW, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F12};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -60,6 +66,9 @@ enum Command {
     Hide,
     Frame(Arc<HdrFrame>),
     Settings(Box<Settings>),
+    /// Message and stats text drawn over the game (empty = none), since the
+    /// Slint window with its own copies is hidden behind this one.
+    Overlay { toast: String, stats: String },
     Quit,
 }
 
@@ -105,6 +114,10 @@ impl HdrOutput {
 
     pub fn frame(&self, frame: Arc<HdrFrame>) {
         let _ = self.tx.send(Command::Frame(frame));
+    }
+
+    pub fn overlay(&self, toast: String, stats: String) {
+        let _ = self.tx.send(Command::Overlay { toast, stats });
     }
 
     pub fn settings(&self, settings: &Settings) {
@@ -325,6 +338,8 @@ fn run(rx: Receiver<Command>, events: &dyn Fn(HdrEvent), refresh_hz: &AtomicU32)
     let mut peak_nits = 1000.0;
     let mut dirty = false;
     let mut bfi = Bfi::default();
+    let (mut toast, mut stats) = (String::new(), String::new());
+    let mut overlay_dirty = false;
 
     loop {
         unsafe {
@@ -350,6 +365,8 @@ fn run(rx: Receiver<Command>, events: &dyn Fn(HdrEvent), refresh_hz: &AtomicU32)
         if window_events.resized {
             renderer.resize()?;
             dirty = true;
+            // Text is sized to the output.
+            overlay_dirty = true;
         }
 
         // Wait briefly for work; presenting with vsync paces the loop while
@@ -409,11 +426,23 @@ fn run(rx: Receiver<Command>, events: &dyn Fn(HdrEvent), refresh_hz: &AtomicU32)
                     settings = *s;
                     dirty = true;
                 }
+                Command::Overlay { toast: t, stats: s } => {
+                    if t != toast || s != stats {
+                        (toast, stats) = (t, s);
+                        overlay_dirty = true;
+                    }
+                }
                 Command::Quit => unsafe {
                     let _ = DestroyWindow(hwnd);
                     return Ok(());
                 },
             }
+        }
+
+        if overlay_dirty {
+            renderer.set_overlays(&toast, &stats)?;
+            overlay_dirty = false;
+            dirty = true;
         }
 
         // BFI only works when every refresh is presented, so it keeps vsync on.
@@ -453,6 +482,11 @@ struct Params {
     bottom_gain: f32,
     top_line: f32,
     bottom_line: f32,
+    toast_rect: [f32; 4],
+    stats_rect: [f32; 4],
+    /// scRGB value of the overlay text's white.
+    overlay_gain: f32,
+    _pad: [f32; 3],
 }
 
 struct ScreenTexture {
@@ -473,6 +507,8 @@ struct Renderer {
     sampler: ID3D11SamplerState,
     params: ID3D11Buffer,
     textures: [Option<ScreenTexture>; 2],
+    /// Message (toast) and stats text, premultiplied RGBA.
+    overlays: [Option<ScreenTexture>; 2],
     rgba: Vec<u8>,
     /// `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` when the display path supports it.
     swap_flags: DXGI_SWAP_CHAIN_FLAG,
@@ -500,6 +536,77 @@ fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob, String> {
 
 fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
     unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }
+}
+
+/// `text` in white on a dark box, `px` pixels high, as premultiplied RGBA
+/// (width, height, bytes). Drawn with GDI's greyscale antialiasing, whose
+/// coverage becomes the alpha.
+fn text_image(text: &str, px: i32) -> Option<(usize, usize, Vec<u8>)> {
+    const BOX_ALPHA: f32 = 0.75;
+    if text.is_empty() {
+        return None;
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let font = CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            w!("Segoe UI"),
+        );
+        let old_font = SelectObject(dc, font.into());
+        let mut measure = RECT::default();
+        DrawTextW(dc, &mut wide, &mut measure, DT_CALCRECT | DT_NOPREFIX);
+        let (pad_x, pad_y) = (px * 3 / 4, px * 2 / 5);
+        let (w, h) = (measure.right + pad_x * 2, measure.bottom + pad_y * 2);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let result = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok().filter(|_| !bits.is_null()).map(|bitmap| {
+            let old_bitmap = SelectObject(dc, bitmap.into());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(0x00ff_ffff));
+            let mut area = RECT { left: pad_x, top: pad_y, right: w - pad_x, bottom: h - pad_y };
+            DrawTextW(dc, &mut wide, &mut area, DT_NOPREFIX);
+            let _ = GdiFlush();
+            let bgra = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+            let mut rgba = Vec::with_capacity(bgra.len());
+            for px in bgra.chunks_exact(4) {
+                let coverage = px[1] as f32 / 255.0;
+                let alpha = BOX_ALPHA * (1.0 - coverage) + coverage;
+                let white = px[1];
+                rgba.extend_from_slice(&[white, white, white, (alpha * 255.0).round() as u8]);
+            }
+            SelectObject(dc, old_bitmap);
+            let _ = DeleteObject(bitmap.into());
+            (w as usize, h as usize, rgba)
+        });
+        SelectObject(dc, old_font);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(dc);
+        result
+    }
 }
 
 fn err(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
@@ -601,6 +708,7 @@ impl Renderer {
                 sampler: sampler.unwrap(),
                 params: params.unwrap(),
                 textures: [None, None],
+                overlays: [None, None],
                 rgba: Vec::new(),
                 swap_flags,
                 vsync: true,
@@ -655,29 +763,49 @@ impl Renderer {
         ((r.right - r.left).max(1) as f32, (r.bottom - r.top).max(1) as f32)
     }
 
+    /// Draw the message and stats text into their textures, sized for the output.
+    fn set_overlays(&mut self, toast: &str, stats: &str) -> Result<(), String> {
+        let (_, out_h) = self.output_size();
+        let sizes = [(out_h / 40.0).max(16.0) as i32, (out_h / 60.0).max(13.0) as i32];
+        for (slot, (text, px)) in [toast, stats].into_iter().zip(sizes).enumerate() {
+            self.overlays[slot] = match text_image(text, px) {
+                Some((w, h, rgba)) => Some(self.create_texture(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, Some(&rgba))?),
+                None => None,
+            };
+        }
+        Ok(())
+    }
+
+    fn create_texture(&self, width: usize, height: usize, format: DXGI_FORMAT, data: Option<&[u8]>) -> Result<ScreenTexture, String> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width as u32,
+            Height: height as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let initial = data.map(|d| D3D11_SUBRESOURCE_DATA { pSysMem: d.as_ptr().cast(), SysMemPitch: (width * 4) as u32, SysMemSlicePitch: 0 });
+        unsafe {
+            let mut texture = None;
+            self.device
+                .CreateTexture2D(&desc, initial.as_ref().map(|i| i as *const _), Some(&mut texture))
+                .map_err(err("creating a texture"))?;
+            let texture = texture.unwrap();
+            let mut view = None;
+            self.device.CreateShaderResourceView(&texture, None, Some(&mut view)).map_err(err("creating a texture view"))?;
+            Ok(ScreenTexture { width, height, texture, view: view.unwrap() })
+        }
+    }
+
     /// Upload a screen as an sRGB texture (so sampling returns linear light).
     fn upload(&mut self, slot: usize, plane: &Plane) -> Result<(), String> {
         let reuse = matches!(&self.textures[slot], Some(t) if t.width == plane.width && t.height == plane.height);
         if !reuse {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: plane.width as u32,
-                Height: plane.height as u32,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                ..Default::default()
-            };
-            unsafe {
-                let mut texture = None;
-                self.device.CreateTexture2D(&desc, None, Some(&mut texture)).map_err(err("creating a screen texture"))?;
-                let texture = texture.unwrap();
-                let mut view = None;
-                self.device.CreateShaderResourceView(&texture, None, Some(&mut view)).map_err(err("creating a texture view"))?;
-                self.textures[slot] = Some(ScreenTexture { width: plane.width, height: plane.height, texture, view: view.unwrap() });
-            }
+            self.textures[slot] = Some(self.create_texture(plane.width, plane.height, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, None)?);
         }
         self.rgba.clear();
         self.rgba.reserve(plane.width * plane.height * 4);
@@ -724,6 +852,19 @@ impl Renderer {
         let (bottom_style, bottom_gain, bottom_line) = screen(placement.bottom, size(&frame.bottom));
 
         let rect = |p: Option<layout::Placement>| p.map(|p| [p.x, p.y, p.w, p.h]).unwrap_or_default();
+        // Text goes where the Slint window shows it: the message centred near
+        // the top, stats in the top-left corner. Not over the menu's preview.
+        let show_overlays = !PREVIEW.with(|p| p.get());
+        let overlay_rect = |slot: usize, centred: bool| match &self.overlays[slot] {
+            Some(t) if show_overlays => {
+                let (w, h) = (t.width as f32, t.height as f32);
+                let margin = (out_h * 0.012).round();
+                let x = if centred { ((out_w - w) / 2.0).round() } else { margin };
+                let y = if centred { (out_h * 0.05).round() } else { margin };
+                [x, y, w, h]
+            }
+            _ => [0.0; 4],
+        };
         let params = Params {
             top_rect: rect(placement.top),
             bottom_rect: rect(placement.bottom),
@@ -737,6 +878,10 @@ impl Renderer {
             bottom_gain,
             top_line,
             bottom_line,
+            toast_rect: overlay_rect(0, true),
+            stats_rect: overlay_rect(1, false),
+            overlay_gain: settings.hdr_brightness / SCRGB_NITS,
+            _pad: [0.0; 3],
         };
 
         let target = self.render_target()?;
@@ -753,6 +898,8 @@ impl Renderer {
             let views = [
                 frame.top.as_ref().and(self.textures[0].as_ref()).map(|t| t.view.clone()),
                 frame.bottom.as_ref().and(self.textures[1].as_ref()).map(|t| t.view.clone()),
+                self.overlays[0].as_ref().map(|t| t.view.clone()),
+                self.overlays[1].as_ref().map(|t| t.view.clone()),
             ];
             ctx.PSSetShaderResources(0, Some(&views));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));

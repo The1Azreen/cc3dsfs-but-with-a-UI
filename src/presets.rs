@@ -109,6 +109,9 @@ impl Preset {
         s.crop_3ds = 0;
         s.split_windows = false;
         s.mode_3d = 0;
+        s.depth_shift = 0;
+        // Tate mode, glasses colours and swap eyes describe the monitor and
+        // glasses, not the screen setup, so they stay.
     }
 }
 
@@ -133,5 +136,8 @@ mod tests {
         let mut s = Settings { volume: 37, theme: 3, ..Settings::default() };
         PRESETS[0].apply(&mut s);
         assert_eq!((s.volume, s.theme, s.layout), (37, 3, TOP_ONLY));
+        let mut s = Settings { tate: 1, swap_eyes: true, anaglyph_style: 2, depth_shift: 4, mode_3d: 2, ..Settings::default() };
+        PRESETS[0].apply(&mut s);
+        assert_eq!((s.tate, s.swap_eyes, s.anaglyph_style, s.depth_shift, s.mode_3d), (1, true, 2, 0, 0));
     }
 }

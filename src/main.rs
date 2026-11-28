@@ -3,9 +3,11 @@
 mod audio;
 mod bfi;
 mod capture;
+mod gamepad;
 #[cfg(windows)]
 mod hdr;
-// Only the Windows HDR window lays screens out outside Slint (tests use it everywhere).
+// The HDR window lays screens out outside Slint; everywhere, tate mode's
+// arrangement comes from here.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod layout;
 mod presets;
@@ -96,6 +98,7 @@ impl App {
         ui.set_smoothing(s.smoothing);
         ui.set_top_rotation(s.top_rotation);
         ui.set_bottom_rotation(s.bottom_rotation);
+        ui.set_tate(s.tate.clamp(0, 2));
         ui.set_game_crops(s.game_crops);
         ui.set_volume(s.volume as f32);
         ui.set_muted(s.muted);
@@ -122,6 +125,14 @@ impl App {
         ui.set_audio_device_index(index as i32);
         drop(s);
         self.refresh_crops();
+        self.push_view_layout();
+    }
+
+    /// The arrangement and offset the screens are drawn with (tate mode turns them).
+    fn push_view_layout(&self) {
+        let (arrangement, offset) = layout::effective(&self.settings.borrow());
+        self.ui.set_view_arrangement(arrangement);
+        self.ui.set_view_offset(offset);
     }
 
     /// Read the UI properties back into settings.
@@ -136,6 +147,7 @@ impl App {
         s.smoothing = ui.get_smoothing();
         s.top_rotation = ui.get_top_rotation();
         s.bottom_rotation = ui.get_bottom_rotation();
+        s.tate = ui.get_tate();
         s.game_crops = ui.get_game_crops();
         if self.is_3ds() {
             s.crop_3ds = ui.get_crop_index();
@@ -187,11 +199,13 @@ impl App {
         }
         if s.show_stats != previous.show_stats {
             self.refresh_stats(0, 0);
+            self.sync_hdr_overlay();
         }
         if s.audio_device != previous.audio_device {
             self.open_audio();
         }
         self.capture.set_3d(s.enable_3d);
+        self.push_view_layout();
         if s.game_crops != previous.game_crops {
             self.refresh_crops();
         }
@@ -408,17 +422,58 @@ impl App {
         }
     }
 
+    /// Press and release `key` in the main window, as if typed.
+    fn send_key(&self, key: slint::platform::Key) {
+        use slint::platform::WindowEvent;
+        let text = SharedString::from(key);
+        let window = self.ui.window();
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+    }
+
+    /// A controller button: the same keys as the keyboard, see `gamepad.rs`.
+    fn pad_action(&self, action: gamepad::Action) {
+        use gamepad::Action;
+        use slint::platform::Key;
+        // From now on, the menu and pages open with their first item focused.
+        self.ui.set_nav_used(true);
+        match action {
+            Action::Up => self.send_key(Key::UpArrow),
+            Action::Down => self.send_key(Key::DownArrow),
+            Action::Left => self.send_key(Key::LeftArrow),
+            Action::Right => self.send_key(Key::RightArrow),
+            Action::Accept => self.send_key(Key::Return),
+            Action::Back => self.send_key(Key::Escape),
+            Action::Previous => self.send_key(Key::Backtab),
+            Action::Next => self.send_key(Key::Tab),
+            Action::Menu => self.ui.invoke_menu_button(),
+            Action::Screenshot => self.take_screenshot(),
+        }
+    }
+
     fn toast(&self, message: &str) {
         self.ui.set_toast(message.into());
+        self.sync_hdr_overlay();
         let weak = self.ui.as_weak();
         let message = SharedString::from(message);
         slint::Timer::single_shot(Duration::from_millis(2500), move || {
             if let Some(ui) = weak.upgrade() {
                 if ui.get_toast() == message {
                     ui.set_toast(SharedString::new());
+                    with_app(|app| app.sync_hdr_overlay());
                 }
             }
         });
+    }
+
+    /// The HDR window covers the Slint window's message and stats, so it
+    /// draws its own copies.
+    fn sync_hdr_overlay(&self) {
+        #[cfg(windows)]
+        if let Some(output) = self.hdr.borrow().as_ref() {
+            let stats = if self.settings.borrow().show_stats && self.connected.borrow().is_some() { self.ui.get_stats().to_string() } else { String::new() };
+            output.overlay(self.ui.get_toast().to_string(), stats);
+        }
     }
 
     /// The last captured frame as currently shown, or None before the first frame.
@@ -475,6 +530,7 @@ impl App {
             info.driver.label(),
         );
         self.ui.set_stats(text.into());
+        self.sync_hdr_overlay();
     }
 
     /// Remember where the windows are, for the next launch. Called before
@@ -795,6 +851,16 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.on_menu_visibility_changed(|shown| {
         with_app(|app| {
+            // Opened while the HDR window had the screen (a controller, or a
+            // shortcut typed there): take the focus back, or Windows shows the
+            // taskbar over the fullscreen menu.
+            #[cfg(windows)]
+            if shown && !app.menu_shown.get() && app.hdr_visible.get() && app.hdr_preview.get().is_none() {
+                let _ = app.ui.show();
+                if let Some(hwnd) = app.main_hwnd() {
+                    hdr::activate(hwnd);
+                }
+            }
             app.menu_shown.set(shown);
             if shown {
                 app.refresh_hdr_status();
@@ -860,6 +926,13 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.on_screenshot(|| with_app(|app| app.take_screenshot()));
     ui.on_notify(|message| with_app(|app| app.toast(&message)));
+    // Arrow keys and the D-pad move the focus with Tab / Shift+Tab, after
+    // the key that asked for it has been handled.
+    ui.on_nav_move(|direction| {
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            with_app(|app| app.send_key(if direction < 0 { slint::platform::Key::Backtab } else { slint::platform::Key::Tab }))
+        });
+    });
 
     ui.on_quit(|| {
         with_app(|app| app.remember_geometry());
@@ -926,6 +999,16 @@ fn main() -> Result<(), slint::PlatformError> {
     };
     update_clock();
     clock_timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), update_clock);
+
+    // Controllers, polled about once a frame.
+    let pad_timer = slint::Timer::default();
+    let pads = RefCell::new(gamepad::Gamepads::new());
+    pad_timer.start(slint::TimerMode::Repeated, Duration::from_millis(16), move || {
+        let actions = pads.borrow_mut().poll(std::time::Instant::now());
+        for action in actions {
+            with_app(|app| app.pad_action(action));
+        }
+    });
 
     // Keep the HDR window over the live preview as pages open and close and
     // the window moves or resizes.

@@ -35,15 +35,16 @@ This is a Rust rewrite of [cc3dsfs](https://github.com/Lorenzooone/cc3dsfs) by L
 - Split mode: the bottom screen opens in its own window, which you can put on a second monitor.
 - Fullscreen, integer scaling and optional smoothing.
 - The built-in crops from the original (DS, GBA, Virtual Console), plus optional game-specific crops.
-- Screen rotation for each screen.
+- Screen rotation for each screen, and tate mode, which turns the whole console (both screens and the layout) for a monitor on its side or DS games held sideways.
 - Audio with volume, mute and output device selection, tuned for low latency.
 - 3D capture, shown as the left eye only, side by side, or for 3D glasses (red/cyan, red/cyan grey, green/magenta or amber/blue), with swap eyes and a depth slider.
 - Screenshots (F12 or the Screenshot button in the HOME Menu), saved as PNGs in `Pictures\cc3dsfs` and copied to the clipboard on Windows.
 - GBA colour correction for GBA and Virtual Console games.
 - Audio delay (0–300 ms) to line sound up with a TV or upscaler that adds video lag.
-- Stats overlay: capture and shown frame rates, bad transfers, 2D/3D, USB 2/3.
+- Stats overlay: capture and shown frame rates, bad transfers, 2D/3D, USB 2/3. With HDR output, the HDR window shows the stats and messages too.
 - Remembers the size and position of the main and bottom windows.
-- Shortcuts while capturing: 1–4 load a profile, Tab / Shift+Tab change the layout, D the 3D display, F the screen filter, G colour correction, S the stats overlay, M mute, F12 screenshot.
+- Shortcuts while capturing: 1–4 load a profile, Tab / Shift+Tab change the layout, T tate mode, D the 3D display, F the screen filter, G colour correction, S the stats overlay, M mute, F12 screenshot.
+- Keyboard and controller navigation: arrows (or the D-pad / left stick) move around the HOME Menu and pages, Left / Right change a setting, Enter (A) selects, Esc (B) goes back. On a controller, Start or HOME opens and closes the menu, Select takes a screenshot and LB / RB change the layout. Works with Xbox-style and most other controllers, on Windows and on the Pi kiosk.
 - 4 profile slots; settings are saved automatically.
 - Seven console-colour themes.
 
@@ -203,7 +204,7 @@ On a Raspberry Pi 400 (or Pi 4, Pi 5, Pi 3), cc3dsfs can run as a kiosk: the Pi 
 ### What you need
 
 - Raspberry Pi OS **Lite (64-bit)**. Bookworm or newer.
-- SSH or a keyboard for the first setup. The Pi 400's built-in keyboard works in the kiosk too.
+- SSH or a keyboard for the first setup. The Pi 400's built-in keyboard works in the kiosk too, and so does a USB or Bluetooth game controller.
 
 ### Install
 
@@ -235,7 +236,7 @@ The kiosk outputs 1920×1080 at 60 Hz by default. To change it, edit `/etc/cc3ds
 - `MODE`: the HDMI mode, e.g. `1280x720@60`. `sudo cc3dsfs-kiosk --list-modes` shows what the display offers.
 - `OUTPUT`: which HDMI port to use. On a Pi 400, `HDMI-A-1` is the port next to the power socket.
 - `BACKEND`: set to `linuxkms-software` if the GPU renderer doesn't work.
-- `ROTATION`: rotates the whole picture (0, 90, 180 or 270).
+- `ROTATION`: rotates the whole picture (0, 90, 180 or 270). Use this for a display mounted on its side: the menu turns too. Tate mode (Layout page) turns only the game.
 
 If the upscaler or TV is switched on after the Pi, the kiosk retries until a display appears. If the Pi still doesn't detect it, reinstall with `sudo ./pi/install.sh --force-hdmi`. This keeps HDMI on at the configured mode even when no display is detected.
 

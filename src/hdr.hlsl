@@ -18,10 +18,15 @@ cbuffer Params : register(b0)
     float bottom_gain;
     float top_line;      // fine grid line width, in output pixels
     float bottom_line;
+    float4 toast_rect;   // message text, 1:1 output pixels; w = 0 when none
+    float4 stats_rect;   // stats overlay text
+    float overlay_gain;  // scRGB value of the text's white
 };
 
 Texture2D top_tex : register(t0);
 Texture2D bottom_tex : register(t1);
+Texture2D toast_tex : register(t2);   // premultiplied RGBA
+Texture2D stats_tex : register(t3);
 SamplerState point_sampler : register(s0);
 
 struct VsOut
@@ -111,5 +116,14 @@ float4 ps_main(VsOut i) : SV_Target
         c = screen_color(top_tex, top_rect, top_size, top_style, top_gain, top_line, p);
     else if (inside(p, bottom_rect))
         c = screen_color(bottom_tex, bottom_rect, bottom_size, bottom_style, bottom_gain, bottom_line, p);
+    // Message and stats text over the game, like the Slint window's.
+    if (inside(p, toast_rect)) {
+        float4 t = toast_tex.Load(int3(p - toast_rect.xy, 0));
+        c = c * (1 - t.a) + t.rgb * overlay_gain;
+    }
+    if (inside(p, stats_rect)) {
+        float4 t = stats_tex.Load(int3(p - stats_rect.xy, 0));
+        c = c * (1 - t.a) + t.rgb * overlay_gain;
+    }
     return float4(roll_off(c), 1);
 }
