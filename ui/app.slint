@@ -203,6 +203,7 @@ export component AppWindow inherits Window {
     in property <bool> connecting;
     in property <bool> is-3ds: true;
     in property <bool> can-3d;
+    in property <string> no-3d-reason: "Needs a New 3DS XL board with 3D support on a USB 3 port";
     in property <string> device-name;
     in property <string> device-driver;
     in property <string> status-message;
@@ -242,6 +243,8 @@ export component AppWindow inherits Window {
     in-out property <bool> enable-3d;
     in-out property <int> mode-3d;
     in-out property <bool> swap-eyes;
+    in-out property <bool> sbs-half;
+    in-out property <bool> sbs-bottom;
     in-out property <int> anaglyph-style;
     in-out property <float> depth-shift;
     in-out property <int> color-correction;
@@ -992,7 +995,7 @@ export component AppWindow inherits Window {
                     back => { root.page = ""; }
                     Row {
                         label: root.can-3d ? "This board supports 3D" : "3D not available";
-                        hint: root.can-3d ? "" : "Needs a New 3DS XL board with 3D support on a USB 3 port";
+                        hint: root.can-3d ? "" : root.no-3d-reason;
                     }
                     ToggleRow {
                         label: "Capture in 3D";
@@ -1010,6 +1013,19 @@ export component AppWindow inherits Window {
                         label: "Swap eyes";
                         alt: true;
                         checked <=> root.swap-eyes;
+                        toggled => { root.changed(); }
+                    }
+                    if root.mode-3d == 1: ToggleRow {
+                        label: "Half side by side";
+                        hint: "Squeezes both eyes into one normal-width picture. Use it if the VR app or 3D TV shows the picture stretched";
+                        alt: true;
+                        checked <=> root.sbs-half;
+                        toggled => { root.changed(); }
+                    }
+                    if root.mode-3d == 1: ToggleRow {
+                        label: "Bottom screen in each eye";
+                        hint: "For VR: puts the bottom screen under the 3D top screen in both eyes. Use with fullscreen";
+                        checked <=> root.sbs-bottom;
                         toggled => { root.changed(); }
                     }
                     if root.mode-3d == 2: StepperRow {

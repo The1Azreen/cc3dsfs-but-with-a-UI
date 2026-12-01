@@ -183,9 +183,9 @@ impl Session for LegacySession {
             };
             if self.desc.board == BoardKind::Old3ds {
                 let audio = frame::audio_after_video(&data, VIDEO_SIZE_3DS_2D, O3DS_SAMPLES_IN);
-                out.push(frame::old_3ds(&data), &audio);
+                out.push(frame::old_3ds(&data, out.spare()), &audio);
             } else {
-                out.push(frame::ds(&data), &[]);
+                out.push(frame::ds(&data, out.spare()), &[]);
             }
         }
         Ok(())

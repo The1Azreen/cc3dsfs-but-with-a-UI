@@ -302,7 +302,7 @@ impl Session for Ftd2Session {
                 continue;
             }
             let audio = frame::audio_after_video(data, VIDEO_SIZE_DS, MAX_SAMPLES);
-            out.push(frame::ds(data), &audio);
+            out.push(frame::ds(data, out.spare()), &audio);
         }
         Ok(())
     }

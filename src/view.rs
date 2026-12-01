@@ -293,6 +293,13 @@ impl Mode3d {
     }
 }
 
+/// Whether the board should send the 3D stream: only when 3D is on and the
+/// right eye is actually shown. "Left eye only" gets the 2D stream instead,
+/// which is a third smaller and needs no right-eye decoding.
+pub fn capture_3d_needed(s: &crate::settings::Settings) -> bool {
+    s.enable_3d && (Mode3d::from_i32(s.mode_3d) != Mode3d::LeftEye || s.swap_eyes)
+}
+
 /// Everything about how a frame is turned into the shown screens.
 #[derive(Clone, Copy, Debug)]
 pub struct RenderOptions {
@@ -305,6 +312,12 @@ pub struct RenderOptions {
     pub anaglyph: Anaglyph,
     /// Source pixels each eye's image moves outwards (positive: further away).
     pub depth_shift: i32,
+    /// Side by side squeezed into one normal-width image.
+    pub sbs_half: bool,
+    /// Side by side with the bottom screen under the top one in each eye.
+    pub sbs_bottom: bool,
+    /// Gap between the screens in each eye, in source pixels.
+    pub gap: usize,
     pub color: ColorCorrection,
 }
 
@@ -317,6 +330,9 @@ impl RenderOptions {
             swap_eyes: s.swap_eyes,
             anaglyph: Anaglyph::from_i32(s.anaglyph_style),
             depth_shift: s.depth_shift,
+            sbs_half: s.sbs_half,
+            sbs_bottom: s.sbs_bottom,
+            gap: s.separator.max(0) as usize,
             color: ColorCorrection::from_i32(s.color_correction),
         }
     }
@@ -355,9 +371,43 @@ pub fn render(frame: &Frame, crop: &Crop, o: &RenderOptions) -> Screens {
             let d = o.depth_shift;
             let left = |x: usize, y: usize| px(l, c.x + (x as i32 + d).clamp(0, max_x) as usize, c.y + y);
             let right = |x: usize, y: usize| px(r, c.x + (x as i32 - d).clamp(0, max_x) as usize, c.y + y);
-            Some(if o.mode_3d == Mode3d::SideBySide {
-                build(c.w * 2, c.h, o.top_rotation, |x, y| fix(if x < c.w { left(x, y) } else { right(x - c.w, y) }))
-            } else {
+            if o.mode_3d == Mode3d::SideBySide {
+                let cb = crop.bottom;
+                let with_bottom = o.sbs_bottom && cb.w > 0 && cb.h > 0;
+                // One eye's picture: the top screen, plus the bottom screen
+                // under it (flat, identical in both eyes) for VR.
+                let (eye_w, eye_h) = if with_bottom { (c.w.max(cb.w), c.h + o.gap + cb.h) } else { (c.w, c.h) };
+                let (top_x, bot_x) = ((eye_w - c.w) / 2, (eye_w - cb.w.min(eye_w)) / 2);
+                let eye = |is_left: bool, x: usize, y: usize| -> [u8; 3] {
+                    if y < c.h {
+                        if x < top_x || x >= top_x + c.w {
+                            return [0; 3];
+                        }
+                        fix(if is_left { left(x - top_x, y) } else { right(x - top_x, y) })
+                    } else if y >= c.h + o.gap && x >= bot_x && x < bot_x + cb.w {
+                        fix(px(&frame.bottom, cb.x + x - bot_x, cb.y + y - c.h - o.gap))
+                    } else {
+                        [0; 3]
+                    }
+                };
+                let screens = if o.sbs_half {
+                    // Each eye squeezed to half width, averaging neighbouring pixels.
+                    let half_l = eye_w / 2;
+                    let half_r = eye_w - half_l;
+                    let squeezed = move |is_left: bool, x: usize, half: usize, y: usize| {
+                        let sx = x * eye_w / half;
+                        let (a, b) = (eye(is_left, sx, y), eye(is_left, (sx + 1).min(eye_w - 1), y));
+                        [0, 1, 2].map(|i| ((a[i] as u16 + b[i] as u16 + 1) / 2) as u8)
+                    };
+                    build(eye_w, eye_h, o.top_rotation, |x, y| if x < half_l { squeezed(true, x, half_l, y) } else { squeezed(false, x - half_l, half_r, y) })
+                } else {
+                    build(eye_w * 2, eye_h, o.top_rotation, |x, y| if x < eye_w { eye(true, x, y) } else { eye(false, x - eye_w, y) })
+                };
+                // The bottom screen is already in each eye.
+                let bottom = if with_bottom { None } else { screen(&frame.bottom, cb, o.bottom_rotation) };
+                return Screens { top: Some(screens), bottom };
+            }
+            Some({
                 let m = o.anaglyph.matrices();
                 build(c.w, c.h, o.top_rotation, |x, y| anaglyph_px(&m, fix(left(x, y)), fix(right(x, y))))
             })
@@ -425,6 +475,42 @@ mod tests {
         assert_eq!((top.width, top.height), (HEIGHT_3DS, TOP_WIDTH_3DS));
         let sbs = render(&frame, &CROPS_3DS[0], &opts(Mode3d::SideBySide, false)).top.unwrap();
         assert_eq!(sbs.width, TOP_WIDTH_3DS * 2);
+    }
+
+    #[test]
+    fn half_sbs_squeezes_both_eyes_into_one_width() {
+        let frame = frame_3d([200; 3], [40; 3]);
+        let o = RenderOptions { sbs_half: true, ..opts(Mode3d::SideBySide, false) };
+        let s = render(&frame, &CROPS_3DS[0], &o);
+        let top = s.top.unwrap();
+        assert_eq!((top.width, top.height), (TOP_WIDTH_3DS, HEIGHT_3DS));
+        assert_eq!(px(&top, 0, 0), [200; 3]);
+        assert_eq!(px(&top, TOP_WIDTH_3DS / 2, 0), [40; 3]);
+        assert!(s.bottom.is_some());
+    }
+
+    #[test]
+    fn vr_puts_the_bottom_screen_in_each_eye() {
+        let mut frame = frame_3d([200; 3], [40; 3]);
+        frame.bottom = solid(BOT_WIDTH_3DS, HEIGHT_3DS, [99; 3]);
+        let o = RenderOptions { sbs_bottom: true, gap: 4, ..opts(Mode3d::SideBySide, false) };
+        let s = render(&frame, &CROPS_3DS[0], &o);
+        assert!(s.bottom.is_none(), "bottom screen is drawn inside each eye");
+        let top = s.top.unwrap();
+        assert_eq!((top.width, top.height), (TOP_WIDTH_3DS * 2, HEIGHT_3DS * 2 + 4));
+        let bx = (TOP_WIDTH_3DS - BOT_WIDTH_3DS) / 2;
+        let by = HEIGHT_3DS + 4;
+        // Bottom screen centred under each eye, black around it and in the gap.
+        assert_eq!(px(&top, bx, by), [99; 3]);
+        assert_eq!(px(&top, TOP_WIDTH_3DS + bx, by), [99; 3]);
+        assert_eq!(px(&top, bx - 1, by), [0; 3]);
+        assert_eq!(px(&top, bx, HEIGHT_3DS + 1), [0; 3]);
+        assert_eq!(px(&top, TOP_WIDTH_3DS + 5, 5), [40; 3]);
+
+        let half = RenderOptions { sbs_half: true, ..o };
+        let top = render(&frame, &CROPS_3DS[0], &half).top.unwrap();
+        assert_eq!((top.width, top.height), (TOP_WIDTH_3DS, HEIGHT_3DS * 2 + 4));
+        assert_eq!(px(&top, TOP_WIDTH_3DS / 2 + bx / 2 + 2, by + 2), [99; 3]);
     }
 
     #[test]

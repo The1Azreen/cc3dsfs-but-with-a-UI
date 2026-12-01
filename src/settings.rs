@@ -53,6 +53,12 @@ pub struct Settings {
     /// Moves the two eye images apart (positive, further away) or together
     /// (negative), in source pixels.
     pub depth_shift: i32,
+    /// Side by side: squeeze both eyes into one normal-width image (half SBS)
+    /// instead of putting two full-width eyes next to each other.
+    pub sbs_half: bool,
+    /// Side by side: draw the bottom screen under the 3D top screen in each
+    /// eye, for VR headsets and 3D TVs that only show one image.
+    pub sbs_bottom: bool,
     /// 0 off, 1 GBA screen colours.
     pub color_correction: i32,
     /// fps / bad transfers / capture mode overlay over the game.
@@ -106,6 +112,8 @@ impl Default for Settings {
             swap_eyes: false,
             anaglyph_style: 0,
             depth_shift: 0,
+            sbs_half: false,
+            sbs_bottom: false,
             color_correction: 0,
             show_stats: false,
             audio_delay_ms: 0,

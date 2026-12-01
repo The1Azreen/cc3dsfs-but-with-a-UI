@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::audio::AudioQueue;
-use frame::Frame;
+use frame::{Frame, Spare};
 
 /// Every Loopy board family supported on Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,12 +126,20 @@ impl Output {
         self.shared.bad.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Buffers of a frame that is no longer needed, to decode the next one into.
+    pub fn spare(&self) -> Spare {
+        self.shared.spare.lock().unwrap().take().into()
+    }
+
     pub fn push(&self, frame: Frame, audio: &[i16]) {
         self.shared.captured.fetch_add(1, Ordering::Relaxed);
         if !audio.is_empty() {
             self.audio.push(audio);
         }
-        *self.shared.latest.lock().unwrap() = Some(frame);
+        let unshown = self.shared.latest.lock().unwrap().replace(frame);
+        if unshown.is_some() {
+            *self.shared.spare.lock().unwrap() = unshown;
+        }
         if !self.shared.frame_pending.swap(true, Ordering::AcqRel) {
             (self.notify)();
         }
@@ -144,6 +152,14 @@ pub trait Session: Send {
     /// Whether this board/link can switch to 3D capture.
     fn can_3d(&self) -> bool {
         false
+    }
+    /// Whether the board itself can output 3D, whatever the USB link.
+    fn board_has_3d(&self) -> bool {
+        self.can_3d()
+    }
+    /// Extra diagnostic details for `--probe`.
+    fn details(&self) -> String {
+        String::new()
     }
 }
 
@@ -162,7 +178,7 @@ fn open(info: &DeviceInfo) -> Result<Box<dyn Session>, String> {
 pub enum Event {
     Devices(Vec<DeviceInfo>),
     Connecting(DeviceInfo),
-    Connected { info: DeviceInfo, can_3d: bool },
+    Connected { info: DeviceInfo, can_3d: bool, board_3d: bool },
     Disconnected(Option<String>),
     /// A new frame is ready; fetch it with [`CaptureManager::take_frame`].
     Frame,
@@ -174,6 +190,8 @@ struct Shared {
     want_connected: AtomicBool,
     wanted_serial: Mutex<Option<String>>,
     latest: Mutex<Option<Frame>>,
+    /// A frame the UI is done with; its buffers are reused for the next one.
+    spare: Mutex<Option<Frame>>,
     frame_pending: AtomicBool,
     /// Frames received and transfers thrown away, since the last `take_stats`.
     captured: AtomicU32,
@@ -203,6 +221,7 @@ impl CaptureManager {
             want_connected: AtomicBool::new(auto_connect),
             wanted_serial: Mutex::new(None),
             latest: Mutex::new(None),
+            spare: Mutex::new(None),
             frame_pending: AtomicBool::new(false),
             captured: AtomicU32::new(0),
             bad: AtomicU32::new(0),
@@ -239,6 +258,11 @@ impl CaptureManager {
     /// Frames received and bad transfers since the last call.
     pub fn take_stats(&self) -> (u32, u32) {
         (self.shared.captured.swap(0, Ordering::Relaxed), self.shared.bad.swap(0, Ordering::Relaxed))
+    }
+
+    /// Hand back a frame that is no longer shown, so its buffers get reused.
+    pub fn recycle(&self, frame: Frame) {
+        *self.shared.spare.lock().unwrap() = Some(frame);
     }
 
     pub fn take_frame(&self) -> Option<Frame> {
@@ -289,7 +313,7 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Command>, audio: Arc<AudioQueue>, ev
             }
             if let Some((info, mut session)) = opened {
                 shared.running.store(true, Ordering::Relaxed);
-                events(Event::Connected { info, can_3d: session.can_3d() });
+                events(Event::Connected { info, can_3d: session.can_3d(), board_3d: session.board_has_3d() });
                 let result = session.run(&output);
                 shared.running.store(false, Ordering::Relaxed);
                 drop(session);
@@ -311,4 +335,96 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Command>, audio: Arc<AudioQueue>, ev
             Ok(Command::Wake) | Err(RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+/// `--probe`: connect to every board, report its link and 3D support, then
+/// capture a few seconds in 2D and in 3D, counting good and bad frames.
+pub fn probe(seconds_per_mode: f32) -> String {
+    use std::fmt::Write;
+    let mut report = String::new();
+    let devices = list_devices();
+    if devices.is_empty() {
+        return "No capture boards found.\n".into();
+    }
+    for info in devices {
+        let _ = writeln!(report, "{} via {}", info.display_name(), info.driver.label());
+        let _ = writeln!(report, "  Link: {}", if info.superspeed { "USB 3 (SuperSpeed)" } else { "USB 2 (High-Speed)" });
+        let mut session = match open(&info) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(report, "  Could not open: {e}");
+                continue;
+            }
+        };
+        let _ = writeln!(report, "  Board reports 3D support: {}", if session.board_has_3d() { "yes" } else { "no" });
+        let _ = writeln!(report, "  3D capture available: {}", if session.can_3d() { "yes" } else { "no" });
+        let details = session.details();
+        if !details.is_empty() {
+            let _ = writeln!(report, "  {details}");
+        }
+
+        let shared = Arc::new(Shared {
+            running: AtomicBool::new(true),
+            request_3d: AtomicBool::new(false),
+            want_connected: AtomicBool::new(true),
+            wanted_serial: Mutex::new(None),
+            latest: Mutex::new(None),
+            spare: Mutex::new(None),
+            frame_pending: AtomicBool::new(false),
+            captured: AtomicU32::new(0),
+            bad: AtomicU32::new(0),
+        });
+        let frames_3d = Arc::new(AtomicU32::new(0));
+        let notify = {
+            let shared = shared.clone();
+            let frames_3d = frames_3d.clone();
+            move || {
+                shared.frame_pending.store(false, Ordering::Release);
+                if shared.latest.lock().unwrap().take().is_some_and(|f| f.top_right.is_some()) {
+                    frames_3d.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        };
+        let output = Output { shared: shared.clone(), audio: Arc::new(AudioQueue::default()), notify: Arc::new(notify) };
+        let modes: &[bool] = if session.can_3d() { &[false, true] } else { &[false] };
+        let timer = {
+            let shared = shared.clone();
+            let modes = modes.to_vec();
+            let frames_3d = frames_3d.clone();
+            std::thread::spawn(move || {
+                let mut lines = Vec::new();
+                for is_3d in modes {
+                    shared.request_3d.store(is_3d, Ordering::Relaxed);
+                    // Let the mode switch settle before counting.
+                    std::thread::sleep(Duration::from_millis(700));
+                    shared.captured.store(0, Ordering::Relaxed);
+                    shared.bad.store(0, Ordering::Relaxed);
+                    frames_3d.store(0, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_secs_f32(seconds_per_mode));
+                    let secs = seconds_per_mode.max(0.001);
+                    let good = shared.captured.load(Ordering::Relaxed);
+                    let bad = shared.bad.load(Ordering::Relaxed);
+                    let in_3d = frames_3d.load(Ordering::Relaxed);
+                    lines.push(format!(
+                        "  {} capture: {:.1} fps good ({} of them 3D), {:.1}/s bad transfers",
+                        if is_3d { "3D" } else { "2D" },
+                        good as f32 / secs,
+                        in_3d,
+                        bad as f32 / secs,
+                    ));
+                }
+                shared.running.store(false, Ordering::Relaxed);
+                lines
+            })
+        };
+        let result = session.run(&output);
+        shared.running.store(false, Ordering::Relaxed);
+        for line in timer.join().unwrap_or_default() {
+            let _ = writeln!(report, "{line}");
+        }
+        if let Err(e) = result {
+            let _ = writeln!(report, "  Capture ended with: {e}");
+        }
+    }
+    report
 }

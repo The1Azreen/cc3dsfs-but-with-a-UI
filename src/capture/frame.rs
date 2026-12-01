@@ -31,6 +31,14 @@ impl Plane {
     fn new(width: usize, height: usize) -> Self {
         Self { width, height, rgb: vec![0; width * height * 3] }
     }
+
+    /// Reuses `spare`'s allocation when it has the right size.
+    fn reuse(spare: Option<Plane>, width: usize, height: usize) -> Self {
+        match spare {
+            Some(p) if p.width == width && p.height == height => p,
+            _ => Self::new(width, height),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -42,15 +50,48 @@ pub struct Frame {
     pub bottom: Plane,
 }
 
-/// Copies one 240-pixel input column into column `x` of an upright plane.
+/// The planes of a frame that is no longer shown, to decode the next one into.
+#[derive(Default)]
+pub struct Spare {
+    top: Option<Plane>,
+    top_right: Option<Plane>,
+    bottom: Option<Plane>,
+}
+
+impl From<Option<Frame>> for Spare {
+    fn from(frame: Option<Frame>) -> Self {
+        match frame {
+            Some(f) => Spare { top: Some(f.top), top_right: f.top_right, bottom: Some(f.bottom) },
+            None => Spare::default(),
+        }
+    }
+}
+
+/// Columns are copied in tiles this wide, so each output row is written in
+/// one contiguous run while the input columns are read sequentially.
+const TILE: usize = 16;
+
+/// Copies 240-pixel input columns into the upright plane: output column
+/// `x0 + i` comes from input column `src(i)`, for `i` in `0..n`.
 /// Within a column, pixel 0 is the bottom of the screen.
-#[inline]
-fn put_column(plane: &mut Plane, x: usize, column: &[u8]) {
+fn put_columns(plane: &mut Plane, x0: usize, n: usize, data: &[u8], src: impl Fn(usize) -> usize) {
     let w = plane.width;
-    for y in 0..HEIGHT_3DS {
-        let src = (HEIGHT_3DS - 1 - y) * 3;
-        let dst = (y * w + x) * 3;
-        plane.rgb[dst..dst + 3].copy_from_slice(&column[src..src + 3]);
+    let mut i = 0;
+    while i < n {
+        let count = TILE.min(n - i);
+        let mut cols: [&[u8]; TILE] = [&[]; TILE];
+        for (t, col) in cols.iter_mut().enumerate().take(count) {
+            *col = column(data, src(i + t));
+        }
+        for y in 0..HEIGHT_3DS {
+            let s = (HEIGHT_3DS - 1 - y) * 3;
+            let d = (y * w + x0 + i) * 3;
+            let row = &mut plane.rgb[d..d + count * 3];
+            for (px, col) in row.chunks_exact_mut(3).zip(&cols) {
+                px.copy_from_slice(&col[s..s + 3]);
+            }
+        }
+        i += count;
     }
 }
 
@@ -61,52 +102,37 @@ fn column(data: &[u8], index: usize) -> &[u8] {
 }
 
 /// New 3DS XL (FTD3) board, 2D mode.
-pub fn ftd3_2d(data: &[u8]) -> Frame {
-    let mut top = Plane::new(TOP_WIDTH_3DS, HEIGHT_3DS);
-    let mut bottom = Plane::new(BOT_WIDTH_3DS, HEIGHT_3DS);
-    for i in 0..NO_BOTTOM_COLUMNS {
-        put_column(&mut top, i, column(data, i));
-    }
-    for i in 0..BOT_WIDTH_3DS {
-        put_column(&mut bottom, i, column(data, NO_BOTTOM_COLUMNS + i * 2));
-        put_column(&mut top, NO_BOTTOM_COLUMNS + i, column(data, NO_BOTTOM_COLUMNS + i * 2 + 1));
-    }
+pub fn ftd3_2d(data: &[u8], spare: Spare) -> Frame {
+    let mut top = Plane::reuse(spare.top, TOP_WIDTH_3DS, HEIGHT_3DS);
+    let mut bottom = Plane::reuse(spare.bottom, BOT_WIDTH_3DS, HEIGHT_3DS);
+    put_columns(&mut top, 0, NO_BOTTOM_COLUMNS, data, |i| i);
+    put_columns(&mut bottom, 0, BOT_WIDTH_3DS, data, |i| NO_BOTTOM_COLUMNS + i * 2);
+    put_columns(&mut top, NO_BOTTOM_COLUMNS, BOT_WIDTH_3DS, data, |i| NO_BOTTOM_COLUMNS + i * 2 + 1);
     Frame { is_3ds: true, top, top_right: None, bottom }
 }
 
 /// New 3DS XL (FTD3) board, 3D mode.
-pub fn ftd3_3d(data: &[u8]) -> Frame {
-    let mut left = Plane::new(TOP_WIDTH_3DS, HEIGHT_3DS);
-    let mut right = Plane::new(TOP_WIDTH_3DS, HEIGHT_3DS);
-    let mut bottom = Plane::new(BOT_WIDTH_3DS, HEIGHT_3DS);
-    for i in 0..NO_BOTTOM_COLUMNS {
-        put_column(&mut left, i, column(data, i * 2));
-        put_column(&mut right, i, column(data, i * 2 + 1));
-    }
+pub fn ftd3_3d(data: &[u8], spare: Spare) -> Frame {
+    let mut left = Plane::reuse(spare.top, TOP_WIDTH_3DS, HEIGHT_3DS);
+    let mut right = Plane::reuse(spare.top_right, TOP_WIDTH_3DS, HEIGHT_3DS);
+    let mut bottom = Plane::reuse(spare.bottom, BOT_WIDTH_3DS, HEIGHT_3DS);
+    put_columns(&mut left, 0, NO_BOTTOM_COLUMNS, data, |i| i * 2);
+    put_columns(&mut right, 0, NO_BOTTOM_COLUMNS, data, |i| i * 2 + 1);
     let base = NO_BOTTOM_COLUMNS * 2;
     let last = BOT_WIDTH_3DS - 1;
-    for i in 0..last {
-        put_column(&mut left, NO_BOTTOM_COLUMNS + i, column(data, base + i * 3));
-        put_column(&mut right, NO_BOTTOM_COLUMNS + i, column(data, base + i * 3 + 1));
-        put_column(&mut bottom, i, column(data, base + i * 3 + 2));
-    }
     // The last triple swaps the right-eye and bottom columns.
-    put_column(&mut left, NO_BOTTOM_COLUMNS + last, column(data, base + last * 3));
-    put_column(&mut bottom, last, column(data, base + last * 3 + 1));
-    put_column(&mut right, NO_BOTTOM_COLUMNS + last, column(data, base + last * 3 + 2));
+    put_columns(&mut left, NO_BOTTOM_COLUMNS, BOT_WIDTH_3DS, data, |i| base + i * 3);
+    put_columns(&mut right, NO_BOTTOM_COLUMNS, BOT_WIDTH_3DS, data, |i| base + i * 3 + if i == last { 2 } else { 1 });
+    put_columns(&mut bottom, 0, BOT_WIDTH_3DS, data, |i| base + i * 3 + if i == last { 1 } else { 2 });
     Frame { is_3ds: true, top: left, top_right: Some(right), bottom }
 }
 
 /// Old 3DS (legacy USB) board: 400 top columns followed by 320 bottom columns.
-pub fn old_3ds(data: &[u8]) -> Frame {
-    let mut top = Plane::new(TOP_WIDTH_3DS, HEIGHT_3DS);
-    let mut bottom = Plane::new(BOT_WIDTH_3DS, HEIGHT_3DS);
-    for i in 0..TOP_WIDTH_3DS {
-        put_column(&mut top, i, column(data, i));
-    }
-    for i in 0..BOT_WIDTH_3DS {
-        put_column(&mut bottom, i, column(data, TOP_WIDTH_3DS + i));
-    }
+pub fn old_3ds(data: &[u8], spare: Spare) -> Frame {
+    let mut top = Plane::reuse(spare.top, TOP_WIDTH_3DS, HEIGHT_3DS);
+    let mut bottom = Plane::reuse(spare.bottom, BOT_WIDTH_3DS, HEIGHT_3DS);
+    put_columns(&mut top, 0, TOP_WIDTH_3DS, data, |i| i);
+    put_columns(&mut bottom, 0, BOT_WIDTH_3DS, data, |i| TOP_WIDTH_3DS + i);
     Frame { is_3ds: true, top, top_right: None, bottom }
 }
 
@@ -121,9 +147,9 @@ fn rgb565_to_rgb(px: u16, out: &mut [u8]) {
 }
 
 /// DS boards (old USB and new FTD2): little-endian RGB565 pairs of (bottom, top).
-pub fn ds(data: &[u8]) -> Frame {
-    let mut top = Plane::new(WIDTH_DS, HEIGHT_DS);
-    let mut bottom = Plane::new(WIDTH_DS, HEIGHT_DS);
+pub fn ds(data: &[u8], spare: Spare) -> Frame {
+    let mut top = Plane::reuse(spare.top, WIDTH_DS, HEIGHT_DS);
+    let mut bottom = Plane::reuse(spare.bottom, WIDTH_DS, HEIGHT_DS);
     for p in 0..WIDTH_DS * HEIGHT_DS {
         let b = u16::from_le_bytes([data[p * 4], data[p * 4 + 1]]);
         let t = u16::from_le_bytes([data[p * 4 + 2], data[p * 4 + 3]]);
@@ -170,7 +196,7 @@ mod tests {
 
     #[test]
     fn ftd3_2d_column_order() {
-        let f = ftd3_2d(&tagged_columns(COLUMNS_3DS_2D));
+        let f = ftd3_2d(&tagged_columns(COLUMNS_3DS_2D), Spare::default());
         // First 80 input columns are the left of the top screen.
         assert_eq!(source_column(&f.top, 0, 0), (0, HEIGHT_3DS - 1));
         assert_eq!(source_column(&f.top, 79, HEIGHT_3DS - 1), (79, 0));
@@ -183,7 +209,7 @@ mod tests {
 
     #[test]
     fn ftd3_3d_column_order() {
-        let f = ftd3_3d(&tagged_columns(COLUMNS_3DS_3D));
+        let f = ftd3_3d(&tagged_columns(COLUMNS_3DS_3D), Spare::default());
         let right = f.top_right.as_ref().unwrap();
         assert_eq!(source_column(&f.top, 0, 0).0, 0);
         assert_eq!(source_column(right, 0, 0).0, 1);
@@ -202,7 +228,7 @@ mod tests {
         // Pixel 0: bottom pure red, top pure blue.
         data[0..2].copy_from_slice(&0xF800u16.to_le_bytes());
         data[2..4].copy_from_slice(&0x001Fu16.to_le_bytes());
-        let f = ds(&data);
+        let f = ds(&data, Spare::default());
         assert_eq!(&f.bottom.rgb[0..3], &[255, 0, 0]);
         assert_eq!(&f.top.rgb[0..3], &[0, 0, 255]);
     }
@@ -212,5 +238,25 @@ mod tests {
         let data = vec![0u8; 10 + 7 * 2];
         assert_eq!(audio_after_video(&data, 10, 100).len(), 6);
         assert_eq!(audio_after_video(&data, 10, 4).len(), 4);
+    }
+
+    /// Decoding speed; run with `cargo test --release -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_decode() {
+        let data2 = tagged_columns(COLUMNS_3DS_2D);
+        let data3 = tagged_columns(COLUMNS_3DS_3D);
+        let n = 2000;
+        let mut spare = Spare::default();
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            spare = Some(ftd3_2d(&data2, spare)).into();
+        }
+        let t2 = t.elapsed() / n;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            spare = Some(ftd3_3d(&data3, spare)).into();
+        }
+        println!("2D frame: {:?}, 3D frame: {:?}", t2, t.elapsed() / n);
     }
 }

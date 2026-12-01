@@ -23,7 +23,8 @@ This is a Rust rewrite of [cc3dsfs](https://github.com/Lorenzooone/cc3dsfs) by L
 
 - The FTDI DLLs (`FTD3XX.dll`, `ftd2xx.dll`) are copied next to the executable when you build.
 - You still need the board's driver installed. If an older board isn't detected, use [Zadig](https://zadig.akeo.ie/) to install the WinUSB driver for it.
-- 3D capture needs a New 3DS XL board with 3D support, on a USB 3 port.
+- 3D capture needs a New 3DS XL board with 3D support, on a USB 3 port. Some boards only report 3D after updating to Loopy's newer (2024) firmware.
+- To check a board, run `cc3dsfs.exe --probe > probe.txt` (with cc3dsfs closed). It reports the USB link, whether its firmware enables 3D, and how many good and bad frames it captures in 2D and 3D. It only reads from the board and never changes its firmware.
 
 ## Features
 
@@ -37,7 +38,7 @@ This is a Rust rewrite of [cc3dsfs](https://github.com/Lorenzooone/cc3dsfs) by L
 - The built-in crops from the original (DS, GBA, Virtual Console), plus optional game-specific crops.
 - Screen rotation for each screen, and tate mode, which turns the whole console (both screens and the layout) for a monitor on its side or DS games held sideways.
 - Audio with volume, mute and output device selection, tuned for low latency.
-- 3D capture, shown as the left eye only, side by side, or for 3D glasses (red/cyan, red/cyan grey, green/magenta or amber/blue), with swap eyes and a depth slider.
+- 3D capture, shown as the left eye only, side by side, or for 3D glasses (red/cyan, red/cyan grey, green/magenta or amber/blue), with swap eyes and a depth slider. Side by side can be full or half width, and can put the bottom screen under the 3D top screen in each eye, for VR headsets (through a desktop-mirroring app's SBS mode) and 3D TVs.
 - Screenshots (F12 or the Screenshot button in the HOME Menu), saved as PNGs in `Pictures\cc3dsfs` and copied to the clipboard on Windows.
 - GBA colour correction for GBA and Virtual Console games.
 - Audio delay (0–300 ms) to line sound up with a TV or upscaler that adds video lag.

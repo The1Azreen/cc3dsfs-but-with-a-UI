@@ -161,8 +161,8 @@ pub fn open(info: &DeviceInfo) -> Result<Box<dyn Session>, String> {
                 let _ = io.abort_pipe(BULK_IN);
             }
             let mut io = Io::D3xx(D3xxIo::open(&info.serial).map_err(|e| format!("Second create failed ({e})"))?);
-            let has_3d = configure(&mut io)?;
-            Ok(Box::new(Ftd3Session { io, has_3d, superspeed: info.superspeed }))
+            let (has_3d, cfg) = configure(&mut io)?;
+            Ok(Box::new(Ftd3Session { io, has_3d, cfg, superspeed: info.superspeed }))
         }
         _ => {
             {
@@ -171,8 +171,8 @@ pub fn open(info: &DeviceInfo) -> Result<Box<dyn Session>, String> {
                 let _ = io.abort_pipe(BULK_IN);
             }
             let mut io = Io::Usb(UsbIo::open(&info.serial)?);
-            let has_3d = configure(&mut io)?;
-            Ok(Box::new(Ftd3Session { io, has_3d, superspeed: info.superspeed }))
+            let (has_3d, cfg) = configure(&mut io)?;
+            Ok(Box::new(Ftd3Session { io, has_3d, cfg, superspeed: info.superspeed }))
         }
     }
 }
@@ -195,7 +195,7 @@ fn drain_data(io: &mut dyn Ftd3Io) {
 }
 
 /// Connection setup from `connect_ftd3`. Returns whether the board reports 3D support.
-fn configure(io: &mut dyn Ftd3Io) -> Result<bool, String> {
+fn configure(io: &mut dyn Ftd3Io) -> Result<(bool, Vec<u8>), String> {
     // Firmware info query. Not needed, but the original sequence does it.
     set_spi_access(io, true)?;
     io.write_pipe(BULK_OUT, &[0x80, 0x01, 0xAB, 0x00])?;
@@ -214,7 +214,7 @@ fn configure(io: &mut dyn Ftd3Io) -> Result<bool, String> {
     let read = io.read_pipe(BULK_IN, &mut cfg, None)?;
     let has_3d = !(read >= CFG_3D_SCREEN_POS && cfg[CFG_3D_SCREEN_POS] != 0xc1);
     set_spi_access(io, false)?;
-    Ok(has_3d)
+    Ok((has_3d, cfg[..read.min(cfg.len())].to_vec()))
 }
 
 fn load_firmware(io: &mut dyn Ftd3Io, firmware_id: u8, is_switch: bool) -> Result<(), String> {
@@ -231,6 +231,8 @@ fn load_firmware(io: &mut dyn Ftd3Io, firmware_id: u8, is_switch: bool) -> Resul
 struct Ftd3Session {
     io: Io,
     has_3d: bool,
+    /// Raw reply to the configuration query; byte 3 is the 3D flag.
+    cfg: Vec<u8>,
     superspeed: bool,
 }
 
@@ -277,7 +279,7 @@ fn output_buffer(out: &Output, data: &[u8], mut is_3d: bool) {
         return;
     }
     let video_size = video_in_size(is_3d);
-    let frame = if is_3d { frame::ftd3_3d(data) } else { frame::ftd3_2d(data) };
+    let frame = if is_3d { frame::ftd3_3d(data, out.spare()) } else { frame::ftd3_2d(data, out.spare()) };
     let audio = frame::audio_after_video(data, video_size, SAMPLES_IN);
     out.push(frame, &audio);
 }
@@ -285,6 +287,15 @@ fn output_buffer(out: &Output, data: &[u8], mut is_3d: bool) {
 impl Session for Ftd3Session {
     fn can_3d(&self) -> bool {
         self.can_3d_now()
+    }
+
+    fn board_has_3d(&self) -> bool {
+        self.has_3d
+    }
+
+    fn details(&self) -> String {
+        let hex: Vec<String> = self.cfg.iter().map(|b| format!("{b:02X}")).collect();
+        format!("Config reply: {} (byte 3: C1 = 3D enabled; older firmware may report C0)", hex.join(" "))
     }
 
     fn run(&mut self, out: &Output) -> Result<(), String> {

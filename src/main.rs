@@ -105,6 +105,8 @@ impl App {
         ui.set_enable_3d(s.enable_3d);
         ui.set_mode_3d(s.mode_3d.clamp(0, 2));
         ui.set_swap_eyes(s.swap_eyes);
+        ui.set_sbs_half(s.sbs_half);
+        ui.set_sbs_bottom(s.sbs_bottom);
         ui.set_anaglyph_style(s.anaglyph_style.clamp(0, 3));
         ui.set_depth_shift(s.depth_shift.clamp(-MAX_DEPTH, MAX_DEPTH) as f32);
         ui.set_color_correction(s.color_correction.clamp(0, 1));
@@ -159,6 +161,8 @@ impl App {
         s.enable_3d = ui.get_enable_3d();
         s.mode_3d = ui.get_mode_3d();
         s.swap_eyes = ui.get_swap_eyes();
+        s.sbs_half = ui.get_sbs_half();
+        s.sbs_bottom = ui.get_sbs_bottom();
         s.anaglyph_style = ui.get_anaglyph_style();
         s.depth_shift = ui.get_depth_shift().round() as i32;
         s.color_correction = ui.get_color_correction();
@@ -204,7 +208,7 @@ impl App {
         if s.audio_device != previous.audio_device {
             self.open_audio();
         }
-        self.capture.set_3d(s.enable_3d);
+        self.capture.set_3d(view::capture_3d_needed(&s));
         self.push_view_layout();
         if s.game_crops != previous.game_crops {
             self.refresh_crops();
@@ -590,7 +594,9 @@ impl App {
         match event {
             Event::Frame => {
                 if let Some(frame) = self.capture.take_frame() {
-                    self.last_frame.replace(Some(frame));
+                    if let Some(old) = self.last_frame.replace(Some(frame)) {
+                        self.capture.recycle(old);
+                    }
                     self.frame_count.set(self.frame_count.get() + 1);
                     self.render_last_frame();
                 }
@@ -610,10 +616,11 @@ impl App {
                 ui.set_connecting(true);
                 ui.set_status_message(format!("Connecting to {}…", info.display_name()).into());
             }
-            Event::Connected { info, can_3d } => {
+            Event::Connected { info, can_3d, board_3d } => {
                 ui.set_connecting(false);
                 ui.set_connected(true);
                 ui.set_can_3d(can_3d);
+                ui.set_no_3d_reason(no_3d_reason(&info, can_3d, board_3d).into());
                 ui.set_is_3ds(info.board.is_3ds());
                 ui.set_device_name(info.display_name().into());
                 ui.set_device_driver(info.driver.label().into());
@@ -630,6 +637,7 @@ impl App {
                 ui.set_connected(false);
                 ui.set_connecting(false);
                 ui.set_can_3d(false);
+                ui.set_no_3d_reason("Needs a New 3DS XL board with 3D support on a USB 3 port".into());
                 ui.set_fps(0);
                 if let Some(reason) = &reason {
                     ui.set_status_message(reason.as_str().into());
@@ -742,7 +750,24 @@ fn restore_geometry(app: &App) {
     }
 }
 
+/// Why 3D capture is unavailable on this board, for the 3D page.
+fn no_3d_reason(info: &DeviceInfo, can_3d: bool, board_3d: bool) -> &'static str {
+    use capture::BoardKind;
+    match info.board {
+        _ if can_3d => "",
+        BoardKind::OldDs | BoardKind::NewDs => "DS boards have no 3D screen to capture",
+        BoardKind::Old3ds => "Older 3DS boards can only capture in 2D",
+        BoardKind::New3dsXl if !board_3d => "The board's firmware doesn't enable 3D. Newer Loopy firmware (2024) can turn it on",
+        BoardKind::New3dsXl => "The board supports 3D but is on a USB 2 link. Use a USB 3 port on the PC itself, with a USB 3 cable and no hub",
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
+    // `--probe`: report each board's link and 3D support, test capture, and exit.
+    if std::env::args().any(|a| a == "--probe") {
+        print!("{}", capture::probe(3.0));
+        return Ok(());
+    }
     // Kiosk mode: fullscreen on a single output, power controls instead of Quit.
     let kiosk = std::env::args().any(|a| a == "--kiosk");
     // `--device <serial>`: only use that board (one per window when running two).
@@ -769,7 +794,7 @@ fn main() -> Result<(), slint::PlatformError> {
     if pinned_device.is_some() {
         capture.connect(pinned_device.clone());
     }
-    capture.set_3d(settings.enable_3d);
+    capture.set_3d(view::capture_3d_needed(&settings));
     audio.settings.set_volume(settings.volume as f32 / 100.0);
     audio.settings.set_muted(settings.muted);
     audio.queue.set_delay_ms(settings.audio_delay_ms);

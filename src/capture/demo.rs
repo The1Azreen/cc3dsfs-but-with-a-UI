@@ -28,7 +28,7 @@ impl Session for DemoSession {
                     data[i + 2] = if c % 2 == 0 { 200 } else { 60 };
                 }
             }
-            out.push(frame::ftd3_2d(&data), &[]);
+            out.push(frame::ftd3_2d(&data, out.spare()), &[]);
             t += 1;
             std::thread::sleep(Duration::from_millis(16));
         }
