@@ -333,10 +333,10 @@ export component AppWindow inherits Window {
 
     out property <[string]> layout-names: ["Top above bottom", "Bottom above top", "Side by side", "Side by side (bottom left)", "Top screen only", "Bottom screen only"];
     out property <[string]> mode-3d-names: ["Left eye", "Side by side", "3D glasses"];
-    out property <[string]> anaglyph-names: ["Red/cyan", "Red/cyan (grey)", "Green/magenta", "Amber/blue"];
+    out property <[string]> anaglyph-names: ["Red/cyan", "Red/cyan (grey)", "Green/magenta", "Amber/blue", "Red/cyan (full colour)"];
     // Lens colour for the left eye, per glasses style.
-    out property <[string]> anaglyph-lens: ["Red", "Red", "Green", "Amber"];
-    out property <[string]> anaglyph-other-lens: ["Cyan", "Cyan", "Magenta", "Blue"];
+    out property <[string]> anaglyph-lens: ["Red", "Red", "Green", "Amber", "Red"];
+    out property <[string]> anaglyph-other-lens: ["Cyan", "Cyan", "Magenta", "Blue", "Cyan"];
     out property <[string]> color-correction-names: ["Off", "GBA screen"];
     out property <[string]> tate-names: ["Off", "Turned right", "Turned left"];
     out property <[string]> bfi-names: ["Off", "Auto", "1 black frame", "2 black frames", "3 black frames"];

@@ -182,6 +182,9 @@ pub enum Anaglyph {
     RedCyanGrey,
     GreenMagenta,
     AmberBlue,
+    /// Red/cyan without colour mixing: the left eye's red and the right eye's
+    /// green and blue go straight through. Brightest colours, more ghosting.
+    RedCyanColour,
 }
 
 impl Anaglyph {
@@ -190,6 +193,7 @@ impl Anaglyph {
             1 => Self::RedCyanGrey,
             2 => Self::GreenMagenta,
             3 => Self::AmberBlue,
+            4 => Self::RedCyanColour,
             _ => Self::RedCyan,
         }
     }
@@ -207,6 +211,7 @@ impl Anaglyph {
                 [[-44, -90, -2], [387, 752, -18], [-74, -116, 1255]],
             ),
             Self::RedCyanGrey => ([LUMA, [0; 3], [0; 3]], [[0; 3], LUMA, LUMA]),
+            Self::RedCyanColour => ([[1024, 0, 0], [0; 3], [0; 3]], [[0; 3], [0, 1024, 0], [0, 0, 1024]]),
             Self::GreenMagenta => (
                 [[-63, -162, -40], [291, 684, 146], [-15, -28, 22]],
                 [[542, 722, 25], [-16, -15, -67], [9, 77, 960]],
@@ -460,6 +465,10 @@ mod tests {
         assert!(l[1] > 200 && l[0] == 0 && l[2] < 10, "{l:?}");
         assert!(r[0] > 200 && r[2] > 200 && r[1] == 0, "{r:?}");
         // Amber/blue: left eye red and green, right eye blue.
+        // Full-colour red/cyan passes each eye's channels straight through.
+        let full = Anaglyph::RedCyanColour.matrices();
+        assert_eq!(anaglyph_px(&full, [200, 10, 20], [30, 150, 90]), [200, 150, 90]);
+        assert_eq!(Anaglyph::from_i32(4), Anaglyph::RedCyanColour);
         let ab = Anaglyph::AmberBlue.matrices();
         let l = anaglyph_px(&ab, [255; 3], [0; 3]);
         let r = anaglyph_px(&ab, [0; 3], [255; 3]);

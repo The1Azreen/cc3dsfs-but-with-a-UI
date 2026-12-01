@@ -48,7 +48,7 @@ pub struct Settings {
     /// Use the right eye as the left (cyan/red glasses, or right-eye-first displays).
     pub swap_eyes: bool,
     /// Glasses colours for the anaglyph mode: 0 red/cyan, 1 red/cyan grey,
-    /// 2 green/magenta, 3 amber/blue.
+    /// 2 green/magenta, 3 amber/blue, 4 red/cyan full colour.
     pub anaglyph_style: i32,
     /// Moves the two eye images apart (positive, further away) or together
     /// (negative), in source pixels.

@@ -107,7 +107,7 @@ impl App {
         ui.set_swap_eyes(s.swap_eyes);
         ui.set_sbs_half(s.sbs_half);
         ui.set_sbs_bottom(s.sbs_bottom);
-        ui.set_anaglyph_style(s.anaglyph_style.clamp(0, 3));
+        ui.set_anaglyph_style(s.anaglyph_style.clamp(0, 4));
         ui.set_depth_shift(s.depth_shift.clamp(-MAX_DEPTH, MAX_DEPTH) as f32);
         ui.set_color_correction(s.color_correction.clamp(0, 1));
         ui.set_show_stats(s.show_stats);

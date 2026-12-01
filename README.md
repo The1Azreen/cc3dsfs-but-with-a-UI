@@ -38,7 +38,7 @@ This is a Rust rewrite of [cc3dsfs](https://github.com/Lorenzooone/cc3dsfs) by L
 - The built-in crops from the original (DS, GBA, Virtual Console), plus optional game-specific crops.
 - Screen rotation for each screen, and tate mode, which turns the whole console (both screens and the layout) for a monitor on its side or DS games held sideways.
 - Audio with volume, mute and output device selection, tuned for low latency.
-- 3D capture, shown as the left eye only, side by side, or for 3D glasses (red/cyan, red/cyan grey, green/magenta or amber/blue), with swap eyes and a depth slider. Side by side can be full or half width, and can put the bottom screen under the 3D top screen in each eye, for VR headsets (through a desktop-mirroring app's SBS mode) and 3D TVs.
+- 3D capture, shown as the left eye only, side by side, or for 3D glasses (red/cyan, red/cyan grey, red/cyan full colour, green/magenta or amber/blue), with swap eyes and a depth slider. Side by side can be full or half width, and can put the bottom screen under the 3D top screen in each eye, for VR headsets (through a desktop-mirroring app's SBS mode) and 3D TVs.
 - Screenshots (F12 or the Screenshot button in the HOME Menu), saved as PNGs in `Pictures\cc3dsfs` and copied to the clipboard on Windows.
 - GBA colour correction for GBA and Virtual Console games.
 - Audio delay (0–300 ms) to line sound up with a TV or upscaler that adds video lag.
