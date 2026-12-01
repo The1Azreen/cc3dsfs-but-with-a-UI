@@ -103,7 +103,7 @@ impl App {
         ui.set_volume(s.volume as f32);
         ui.set_muted(s.muted);
         ui.set_enable_3d(s.enable_3d);
-        ui.set_mode_3d(s.mode_3d.clamp(0, 2));
+        ui.set_mode_3d(s.mode_3d.clamp(0, 3));
         ui.set_swap_eyes(s.swap_eyes);
         ui.set_sbs_half(s.sbs_half);
         ui.set_sbs_bottom(s.sbs_bottom);
@@ -487,7 +487,22 @@ impl App {
         let s = self.settings.borrow();
         let crop_index = if frame.is_3ds { s.crop_3ds } else { s.crop_ds };
         let crop = view::crop_for(frame.is_3ds, s.game_crops, crop_index);
-        Some(view::render(frame, crop, &view::RenderOptions::from_settings(&s)))
+        let mut options = view::RenderOptions::from_settings(&s);
+        // Row-interleaved 3D is built at the top screen's size in the main
+        // window. The HDR window lays screens out itself, so it gets the left eye.
+        #[cfg(windows)]
+        let hdr = self.hdr_visible.get();
+        #[cfg(not(windows))]
+        let hdr = false;
+        if options.mode_3d == view::Mode3d::Interleaved && !hdr {
+            let ui = &self.ui;
+            options.interleave = Some(view::Interleave {
+                width: ui.get_top_px_w().max(0) as usize,
+                height: ui.get_top_px_h().max(0) as usize,
+                first_row_left: ui.get_top_px_y().rem_euclid(2) == 0,
+            });
+        }
+        Some(view::render(frame, crop, &options))
     }
 
     /// Save the shown screens as PNGs (F12 or the Screenshot button).
@@ -565,6 +580,9 @@ impl App {
 
     fn render_last_frame(&self) {
         let Some(screens) = self.current_screens() else { return };
+        let (src_w, src_h) = screens.top_layout_size.unwrap_or((0, 0));
+        self.ui.set_top_src_w(src_w as f32);
+        self.ui.set_top_src_h(src_h as f32);
         let top = screens.top.as_ref().map(view::plane_to_image).unwrap_or_default();
         let bottom = screens.bottom.as_ref().map(view::plane_to_image).unwrap_or_default();
         #[cfg(windows)]

@@ -24,11 +24,17 @@ component Screens inherits Rectangle {
     in property <bool> smoothing;
     in property <int> filter-style;
     in property <float> filter-strength;
+    // The top screen's size for layout when its image is built at display
+    // resolution (row-interleaved 3D); 0 uses the image size. The image is
+    // then drawn on whole physical pixels so its rows match the display's.
+    in property <float> top-src-w: 0;
+    in property <float> top-src-h: 0;
+    property <bool> pixel-exact: top-src-w > 0 && top-src-h > 0;
 
     property <bool> has-top: show-top && top-image.width > 0;
     property <bool> has-bottom: show-bottom && bottom-image.width > 0;
-    property <float> tw: has-top ? top-image.width : 0;
-    property <float> th: has-top ? top-image.height : 0;
+    property <float> tw: has-top ? (pixel-exact ? top-src-w : top-image.width) : 0;
+    property <float> th: has-top ? (pixel-exact ? top-src-h : top-image.height) : 0;
     property <float> bw: has-bottom ? bottom-image.width * bottom-scale : 0;
     property <float> bh: has-bottom ? bottom-image.height * bottom-scale : 0;
     property <float> sep: has-top && has-bottom ? separator : 0;
@@ -44,10 +50,18 @@ component Screens inherits Rectangle {
     background: #000000;
 
     // Screen rectangles, shared by each image and its filter.
-    property <length> top-x: root.ox + (root.vertical ? (root.nat-w - root.tw) * root.offset : (root.top-first ? 0 : root.bw + root.sep)) * root.scale * 1phx;
-    property <length> top-y: root.oy + (root.vertical ? (root.top-first ? 0 : root.bh + root.sep) : (root.nat-h - root.th) * root.offset) * root.scale * 1phx;
-    property <length> top-w: root.tw * root.scale * 1phx;
-    property <length> top-h: root.th * root.scale * 1phx;
+    property <length> top-x-exact: root.ox + (root.vertical ? (root.nat-w - root.tw) * root.offset : (root.top-first ? 0 : root.bw + root.sep)) * root.scale * 1phx;
+    property <length> top-y-exact: root.oy + (root.vertical ? (root.top-first ? 0 : root.bh + root.sep) : (root.nat-h - root.th) * root.offset) * root.scale * 1phx;
+    property <length> top-w-exact: root.tw * root.scale * 1phx;
+    property <length> top-h-exact: root.th * root.scale * 1phx;
+    property <length> top-x: root.pixel-exact ? round(root.top-x-exact / 1phx) * 1phx : root.top-x-exact;
+    property <length> top-y: root.pixel-exact ? round(root.top-y-exact / 1phx) * 1phx : root.top-y-exact;
+    property <length> top-w: root.pixel-exact ? round(root.top-w-exact / 1phx) * 1phx : root.top-w-exact;
+    property <length> top-h: root.pixel-exact ? round(root.top-h-exact / 1phx) * 1phx : root.top-h-exact;
+    // The top screen's whole-pixel rectangle, within this component.
+    out property <int> top-px-y: round(root.top-y-exact / 1phx);
+    out property <int> top-px-w: root.has-top ? round(root.top-w-exact / 1phx) : 0;
+    out property <int> top-px-h: root.has-top ? round(root.top-h-exact / 1phx) : 0;
     property <length> bot-x: root.ox + (root.vertical ? (root.nat-w - root.bw) * root.offset : (root.top-first ? root.tw + root.sep : 0)) * root.scale * 1phx;
     property <length> bot-y: root.oy + (root.vertical ? (root.top-first ? root.th + root.sep : 0) : (root.nat-h - root.bh) * root.offset) * root.scale * 1phx;
     property <length> bot-w: root.bw * root.scale * 1phx;
@@ -67,8 +81,8 @@ component Screens inherits Rectangle {
         y: root.top-y;
         width: root.top-w;
         height: root.top-h;
-        columns: root.top-image.width;
-        rows: root.top-image.height;
+        columns: root.tw;
+        rows: root.th;
         filter-style: root.filter-style;
         strength: root.filter-strength;
     }
@@ -244,6 +258,12 @@ export component AppWindow inherits Window {
     in-out property <int> mode-3d;
     in-out property <bool> swap-eyes;
     in-out property <bool> sbs-half;
+    // Row-interleaved 3D: the top screen's layout size, and where it lands.
+    in property <float> top-src-w;
+    in property <float> top-src-h;
+    out property <int> top-px-y: main-screens.top-px-y;
+    out property <int> top-px-w: main-screens.top-px-w;
+    out property <int> top-px-h: main-screens.top-px-h;
     in-out property <bool> sbs-bottom;
     in-out property <int> anaglyph-style;
     in-out property <float> depth-shift;
@@ -332,7 +352,7 @@ export component AppWindow inherits Window {
     callback power(string);
 
     out property <[string]> layout-names: ["Top above bottom", "Bottom above top", "Side by side", "Side by side (bottom left)", "Top screen only", "Bottom screen only"];
-    out property <[string]> mode-3d-names: ["Left eye", "Side by side", "3D glasses"];
+    out property <[string]> mode-3d-names: ["Left eye", "Side by side", "3D glasses", "Row interleaved"];
     out property <[string]> anaglyph-names: ["Red/cyan", "Red/cyan (grey)", "Green/magenta", "Amber/blue", "Red/cyan (full colour)"];
     // Lens colour for the left eye, per glasses style.
     out property <[string]> anaglyph-lens: ["Red", "Red", "Green", "Amber", "Red"];
@@ -460,7 +480,7 @@ export component AppWindow inherits Window {
             reject
         }
 
-        Screens {
+        main-screens := Screens {
             x: 0;
             y: 0;
             width: root.live-preview && root.panel-side ? root.width - root.panel-w : root.width;
@@ -478,6 +498,8 @@ export component AppWindow inherits Window {
             smoothing: root.smoothing;
             filter-style: root.filter-style;
             filter-strength: root.filter-strength / 100;
+            top-src-w: root.top-src-w;
+            top-src-h: root.top-src-h;
         }
 
         // Stats overlay (S while capturing).
@@ -1006,8 +1028,8 @@ export component AppWindow inherits Window {
                     StepperRow {
                         label: "3D display";
                         value: root.mode-3d-names[root.mode-3d];
-                        prev => { root.mode-3d = root.cycle(root.mode-3d, 3, -1); root.changed(); }
-                        next => { root.mode-3d = root.cycle(root.mode-3d, 3, 1); root.changed(); }
+                        prev => { root.mode-3d = root.cycle(root.mode-3d, root.mode-3d-names.length, -1); root.changed(); }
+                        next => { root.mode-3d = root.cycle(root.mode-3d, root.mode-3d-names.length, 1); root.changed(); }
                     }
                     ToggleRow {
                         label: "Swap eyes";
@@ -1027,6 +1049,10 @@ export component AppWindow inherits Window {
                         hint: "For VR: puts the bottom screen under the 3D top screen in both eyes. Use with fullscreen";
                         checked <=> root.sbs-bottom;
                         toggled => { root.changed(); }
+                    }
+                    if root.mode-3d == 3: Row {
+                        label: "Passive 3D displays";
+                        hint: "For polarised-glasses 3D TVs and monitors: each screen row goes to one eye. Use fullscreen. If the depth looks inside out, turn on Swap eyes";
                     }
                     if root.mode-3d == 2: StepperRow {
                         label: "Glasses";

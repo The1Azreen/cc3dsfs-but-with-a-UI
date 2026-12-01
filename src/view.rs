@@ -286,6 +286,10 @@ pub enum Mode3d {
     LeftEye,
     SideBySide,
     Anaglyph,
+    /// Alternate screen rows for each eye, for passive (polarised) 3D
+    /// displays. Built at the exact on-screen size so each row lands on one
+    /// display row.
+    Interleaved,
 }
 
 impl Mode3d {
@@ -293,6 +297,7 @@ impl Mode3d {
         match mode {
             1 => Self::SideBySide,
             2 => Self::Anaglyph,
+            3 => Self::Interleaved,
             _ => Self::LeftEye,
         }
     }
@@ -303,6 +308,16 @@ impl Mode3d {
 /// which is a third smaller and needs no right-eye decoding.
 pub fn capture_3d_needed(s: &crate::settings::Settings) -> bool {
     s.enable_3d && (Mode3d::from_i32(s.mode_3d) != Mode3d::LeftEye || s.swap_eyes)
+}
+
+/// The top screen's exact size on the display, in physical pixels, for the
+/// row-interleaved mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Interleave {
+    pub width: usize,
+    pub height: usize,
+    /// Whether the image's first row is an even display row, which shows the left eye.
+    pub first_row_left: bool,
 }
 
 /// Everything about how a frame is turned into the shown screens.
@@ -323,6 +338,9 @@ pub struct RenderOptions {
     pub sbs_bottom: bool,
     /// Gap between the screens in each eye, in source pixels.
     pub gap: usize,
+    /// Where the top screen lands on the display. Without it the
+    /// row-interleaved mode shows the left eye only.
+    pub interleave: Option<Interleave>,
     pub color: ColorCorrection,
 }
 
@@ -338,6 +356,7 @@ impl RenderOptions {
             sbs_half: s.sbs_half,
             sbs_bottom: s.sbs_bottom,
             gap: s.separator.max(0) as usize,
+            interleave: None,
             color: ColorCorrection::from_i32(s.color_correction),
         }
     }
@@ -353,6 +372,33 @@ impl Default for RenderOptions {
 pub struct Screens {
     pub top: Option<Plane>,
     pub bottom: Option<Plane>,
+    /// The top screen's size for layout, when `top` is built at display
+    /// resolution (row-interleaved 3D) instead of source resolution.
+    pub top_layout_size: Option<(usize, usize)>,
+}
+
+/// Scales both eyes to `il`'s size (nearest pixel) and takes alternate rows
+/// from each. Rows repeating the one two above are copied instead of rebuilt.
+fn interleave(l: &Plane, r: &Plane, il: Interleave) -> Plane {
+    let (w, h) = (il.width, il.height);
+    let (sw, sh) = (l.width, l.height);
+    let xmap: Vec<usize> = (0..w).map(|x| (x * sw / w).min(sw - 1) * 3).collect();
+    let mut dst = vec![0u8; w * h * 3];
+    let row = w * 3;
+    let src_y = |y: usize| (y * sh / h).min(sh - 1);
+    for y in 0..h {
+        let sy = src_y(y);
+        if y >= 2 && src_y(y - 2) == sy {
+            dst.copy_within((y - 2) * row..(y - 1) * row, y * row);
+            continue;
+        }
+        let eye = if (y % 2 == 0) == il.first_row_left { l } else { r };
+        let src = &eye.rgb[sy * sw * 3..(sy + 1) * sw * 3];
+        for (d, &sx) in dst[y * row..(y + 1) * row].chunks_exact_mut(3).zip(&xmap) {
+            d.copy_from_slice(&src[sx..sx + 3]);
+        }
+    }
+    Plane { width: w, height: h, rgb: dst }
 }
 
 /// Crops, combines the 3D eyes, corrects colour and rotates, in a single
@@ -376,6 +422,16 @@ pub fn render(frame: &Frame, crop: &Crop, o: &RenderOptions) -> Screens {
             let d = o.depth_shift;
             let left = |x: usize, y: usize| px(l, c.x + (x as i32 + d).clamp(0, max_x) as usize, c.y + y);
             let right = |x: usize, y: usize| px(r, c.x + (x as i32 - d).clamp(0, max_x) as usize, c.y + y);
+            if o.mode_3d == Mode3d::Interleaved {
+                let bottom = screen(&frame.bottom, crop.bottom, o.bottom_rotation);
+                let Some(il) = o.interleave.filter(|il| il.width > 0 && il.height > 0 && il.width <= 16384 && il.height <= 16384) else {
+                    return Screens { top: screen(l, c, o.top_rotation), bottom, top_layout_size: None };
+                };
+                let lp = build(c.w, c.h, o.top_rotation, |x, y| fix(left(x, y)));
+                let rp = build(c.w, c.h, o.top_rotation, |x, y| fix(right(x, y)));
+                let size = (lp.width, lp.height);
+                return Screens { top: Some(interleave(&lp, &rp, il)), bottom, top_layout_size: Some(size) };
+            }
             if o.mode_3d == Mode3d::SideBySide {
                 let cb = crop.bottom;
                 let with_bottom = o.sbs_bottom && cb.w > 0 && cb.h > 0;
@@ -410,7 +466,7 @@ pub fn render(frame: &Frame, crop: &Crop, o: &RenderOptions) -> Screens {
                 };
                 // The bottom screen is already in each eye.
                 let bottom = if with_bottom { None } else { screen(&frame.bottom, cb, o.bottom_rotation) };
-                return Screens { top: Some(screens), bottom };
+                return Screens { top: Some(screens), bottom, top_layout_size: None };
             }
             Some({
                 let m = o.anaglyph.matrices();
@@ -420,7 +476,7 @@ pub fn render(frame: &Frame, crop: &Crop, o: &RenderOptions) -> Screens {
         Some(right) if o.swap_eyes => screen(right, c, o.top_rotation),
         _ => screen(&frame.top, c, o.top_rotation),
     };
-    Screens { top, bottom: screen(&frame.bottom, crop.bottom, o.bottom_rotation) }
+    Screens { top, bottom: screen(&frame.bottom, crop.bottom, o.bottom_rotation), top_layout_size: None }
 }
 
 #[cfg(test)]
@@ -520,6 +576,45 @@ mod tests {
         let top = render(&frame, &CROPS_3DS[0], &half).top.unwrap();
         assert_eq!((top.width, top.height), (TOP_WIDTH_3DS, HEIGHT_3DS * 2 + 4));
         assert_eq!(px(&top, TOP_WIDTH_3DS / 2 + bx / 2 + 2, by + 2), [99; 3]);
+    }
+
+    #[test]
+    fn interleaved_alternates_eyes_at_display_size() {
+        let frame = frame_3d([200; 3], [40; 3]);
+        let il = Interleave { width: 1000, height: 600, first_row_left: true };
+        let o = RenderOptions { interleave: Some(il), ..opts(Mode3d::Interleaved, false) };
+        let s = render(&frame, &CROPS_3DS[0], &o);
+        assert_eq!(s.top_layout_size, Some((TOP_WIDTH_3DS, HEIGHT_3DS)));
+        let top = s.top.unwrap();
+        assert_eq!((top.width, top.height), (1000, 600));
+        for y in 0..600 {
+            let want = if y % 2 == 0 { [200; 3] } else { [40; 3] };
+            assert_eq!(px(&top, 999, y), want, "row {y}");
+        }
+        // Odd starting row: the first row is the right eye.
+        let o = RenderOptions { interleave: Some(Interleave { first_row_left: false, ..il }), ..o };
+        assert_eq!(px(render(&frame, &CROPS_3DS[0], &o).top.as_ref().unwrap(), 0, 0), [40; 3]);
+        // Without a display size it falls back to the left eye at source size.
+        let o = RenderOptions { interleave: None, ..o };
+        let s = render(&frame, &CROPS_3DS[0], &o);
+        assert_eq!((s.top.as_ref().unwrap().width, s.top_layout_size), (TOP_WIDTH_3DS, None));
+    }
+
+    /// Row-interleave speed; run with `cargo test --release -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_interleave() {
+        let frame = frame_3d([200; 3], [40; 3]);
+        for (w, h) in [(1800, 1080), (3600, 2160)] {
+            let il = Interleave { width: w, height: h, first_row_left: true };
+            let o = RenderOptions { interleave: Some(il), ..opts(Mode3d::Interleaved, false) };
+            let n = 100;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(render(&frame, &CROPS_3DS[0], &o));
+            }
+            println!("interleave {w}x{h}: {:?}", t.elapsed() / n);
+        }
     }
 
     #[test]

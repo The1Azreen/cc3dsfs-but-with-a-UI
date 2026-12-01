@@ -43,7 +43,8 @@ pub struct Settings {
     pub muted: bool,
     pub audio_device: String,
     pub enable_3d: bool,
-    /// How 3D frames are shown: 0 = left eye, 1 = side by side, 2 = red/cyan anaglyph.
+    /// How 3D frames are shown: 0 = left eye, 1 = side by side, 2 = anaglyph
+    /// glasses, 3 = row interleaved.
     pub mode_3d: i32,
     /// Use the right eye as the left (cyan/red glasses, or right-eye-first displays).
     pub swap_eyes: bool,
