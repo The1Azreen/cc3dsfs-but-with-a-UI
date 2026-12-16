@@ -1,10 +1,6 @@
-//! HDR output (Windows): a fullscreen window drawn with Direct3D 11 into a
-//! linear scRGB (FP16) swap chain, so the game can be shown brighter than SDR
-//! white. This makes up for the darkening of the screen filter, like the HDR
-//! injection of the Morph 4K and RetroTINK 4K.
-//!
-//! Slint only draws SDR, so this window replaces the Slint capture view while
-//! it is shown. It runs on its own thread with its own message loop.
+//! HDR output on Windows: a window drawn with Direct3D 11 into a linear
+//! scRGB (FP16) swap chain. It runs on its own thread with its own message
+//! loop.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -31,33 +27,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F11, VK_F12};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCSTR, s, w};
 
+use super::{DisplayInfo, HdrEvent, HdrFrame, Mode, Params, overlay_text_px, rgba_into, shader_params};
 use crate::bfi::Bfi;
 use crate::capture::frame::Plane;
-use crate::layout;
 use crate::settings::Settings;
-
-/// scRGB: 1.0 is 80 nits.
-const SCRGB_NITS: f32 = 80.0;
-
-pub enum HdrEvent {
-    /// Esc or right click in the HDR window.
-    OpenMenu,
-    /// The window was closed (Alt+F4).
-    Closed,
-    /// F12 in the HDR window.
-    Screenshot,
-    /// A typed key (letters, digits, Tab), for the capture shortcuts.
-    Key(String),
-    /// F11 or a double click in the HDR window.
-    ToggleFullscreen,
-    Error(String),
-}
-
-#[derive(Default)]
-pub struct HdrFrame {
-    pub top: Option<Plane>,
-    pub bottom: Option<Plane>,
-}
 
 enum Command {
     /// Show fullscreen on the monitor containing this point.
@@ -72,17 +45,6 @@ enum Command {
     /// Slint window with its own copies is hidden behind this one.
     Overlay { toast: String, stats: String },
     Quit,
-}
-
-/// Where the HDR window is shown.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Mode {
-    /// Covering the monitor, with the focus (the main window is fullscreen).
-    Fullscreen,
-    /// Over the menu's live preview, beside a settings page.
-    Preview,
-    /// Over the game area of the main window, when it is not fullscreen.
-    Windowed,
 }
 
 pub struct HdrOutput {
@@ -148,11 +110,6 @@ impl Drop for HdrOutput {
     }
 }
 
-pub struct DisplayInfo {
-    pub hdr_enabled: bool,
-    pub max_nits: f32,
-}
-
 /// Give a window the keyboard focus. Allowed while one of this process's
 /// windows (the HDR window) has it.
 pub fn activate(hwnd: isize) {
@@ -203,53 +160,6 @@ fn display_for_monitor(monitor: HMONITOR) -> Option<DisplayInfo> {
         }
     }
     None
-}
-
-/// Width of the fine grid's lines in output pixels, for source pixels `cell`
-/// output pixels wide. Same rule as `ui/filter.slint`.
-pub fn fine_line_width(cell: f32) -> f32 {
-    (cell * 0.2).round().max(1.0)
-}
-
-/// The filter drawn for a screen whose source pixels are `cell` output pixels
-/// wide, as in `ui/filter.slint`: none below 2, and below 3 the soft LCD grid
-/// and scanlines become 1-pixel snapped lines (2 fine grid, 4 thin scanlines),
-/// since soft profiles that small only make moiré.
-pub fn effective_style(style: i32, cell: f32) -> i32 {
-    match style {
-        _ if cell < 2.0 => 0,
-        1 if cell < 3.0 => 2,
-        3 if cell < 3.0 => 4,
-        s => s,
-    }
-}
-
-/// How much light a filter lets through, averaged over a source pixel, so
-/// the brightness can be raised by the inverse. Integrates the same profiles
-/// as `hdr.hlsl`, including its gamma-space darkening. `cell` is the source
-/// pixel size in output pixels (the fine grid's lines depend on it).
-pub fn filter_mean(style: i32, edge: f32, cell: f32) -> f32 {
-    if style == 0 || edge <= 0.0 {
-        return 1.0;
-    }
-    let soft = |t: f32| 0.5 + 0.5 * (std::f32::consts::TAU * t).cos();
-    let half_line = (fine_line_width(cell) / cell).min(1.0) / 2.0;
-    let fine = |t: f32| if t < half_line || t > 1.0 - half_line { 1.0 } else { 0.0 };
-    const N: usize = 64;
-    let mut total = 0.0;
-    for i in 0..N {
-        for j in 0..N {
-            let (tx, ty) = ((i as f32 + 0.5) / N as f32, (j as f32 + 0.5) / N as f32);
-            let (dx, dy) = match style {
-                1 => (soft(tx), soft(ty)),
-                2 => (fine(tx), fine(ty)),
-                3 => (0.0, soft(ty)),
-                _ => (0.0, fine(ty)),
-            };
-            total += ((1.0 - edge * dx) * (1.0 - edge * dy)).powf(2.2);
-        }
-    }
-    total / (N * N) as f32
 }
 
 // ---------------------------------------------------------------------------
@@ -498,28 +408,6 @@ fn run(rx: Receiver<Command>, events: &dyn Fn(HdrEvent), refresh_hz: &AtomicU32)
 // ---------------------------------------------------------------------------
 // Direct3D 11
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Params {
-    top_rect: [f32; 4],
-    bottom_rect: [f32; 4],
-    top_size: [f32; 2],
-    bottom_size: [f32; 2],
-    top_style: f32,
-    bottom_style: f32,
-    edge: f32,
-    peak: f32,
-    top_gain: f32,
-    bottom_gain: f32,
-    top_line: f32,
-    bottom_line: f32,
-    toast_rect: [f32; 4],
-    stats_rect: [f32; 4],
-    /// scRGB value of the overlay text's white.
-    overlay_gain: f32,
-    _pad: [f32; 3],
-}
-
 struct ScreenTexture {
     width: usize,
     height: usize,
@@ -548,11 +436,11 @@ struct Renderer {
 }
 
 fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob, String> {
-    let source = include_str!("hdr.hlsl");
+    let source = include_str!("d3d11.hlsl");
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     let result = unsafe {
-        D3DCompile(source.as_ptr().cast(), source.len(), s!("hdr.hlsl"), None, None, entry, target, 0, 0, &mut code, Some(&mut errors))
+        D3DCompile(source.as_ptr().cast(), source.len(), s!("d3d11.hlsl"), None, None, entry, target, 0, 0, &mut code, Some(&mut errors))
     };
     if let Err(e) = result {
         let detail = errors
@@ -797,7 +685,7 @@ impl Renderer {
     /// Draw the message and stats text into their textures, sized for the output.
     fn set_overlays(&mut self, toast: &str, stats: &str) -> Result<(), String> {
         let (_, out_h) = self.output_size();
-        let sizes = [(out_h / 40.0).max(16.0) as i32, (out_h / 60.0).max(13.0) as i32];
+        let sizes = overlay_text_px(out_h);
         for (slot, (text, px)) in [toast, stats].into_iter().zip(sizes).enumerate() {
             self.overlays[slot] = match text_image(text, px) {
                 Some((w, h, rgba)) => Some(self.create_texture(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, Some(&rgba))?),
@@ -838,11 +726,7 @@ impl Renderer {
         if !reuse {
             self.textures[slot] = Some(self.create_texture(plane.width, plane.height, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, None)?);
         }
-        self.rgba.clear();
-        self.rgba.reserve(plane.width * plane.height * 4);
-        for px in plane.rgb.chunks_exact(3) {
-            self.rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-        }
+        rgba_into(&mut self.rgba, plane);
         let texture = &self.textures[slot].as_ref().unwrap().texture;
         unsafe {
             self.context.UpdateSubresource(texture, 0, None, self.rgba.as_ptr().cast(), (plane.width * 4) as u32, 0);
@@ -857,64 +741,16 @@ impl Renderer {
             return self.present_black();
         }
         let (out_w, out_h) = self.output_size();
-        let size = |p: &Option<Plane>| p.as_ref().map(|p| (p.width as f32, p.height as f32));
-        // With split windows the bottom screen is in its own window, as in the Slint view.
-        let placement = layout::compute(settings, out_w, out_h, size(&frame.top), size(&frame.bottom), settings.split_windows);
-
         if let Some(top) = &frame.top {
             self.upload(0, top)?;
         }
         if let Some(bottom) = &frame.bottom {
             self.upload(1, bottom)?;
         }
-
-        // Same rules as the Slint filter, per screen (see `effective_style`).
-        // Each screen is compensated for its own filter.
-        let edge = settings.filter_strength.clamp(0.0, 100.0) / 100.0 * 0.6;
-        let white = settings.hdr_brightness / SCRGB_NITS * bfi_gain;
-        let screen = |p: Option<layout::Placement>, s: Option<(f32, f32)>| {
-            let cell = match (p, s) {
-                (Some(p), Some((w, h))) => (p.w / w).min(p.h / h),
-                _ => 0.0,
-            };
-            let style = effective_style(settings.filter_style, cell);
-            (style as f32, white / filter_mean(style, edge, cell), fine_line_width(cell))
-        };
-        let (top_style, top_gain, top_line) = screen(placement.top, size(&frame.top));
-        let (bottom_style, bottom_gain, bottom_line) = screen(placement.bottom, size(&frame.bottom));
-
-        let rect = |p: Option<layout::Placement>| p.map(|p| [p.x, p.y, p.w, p.h]).unwrap_or_default();
-        // Text goes where the Slint window shows it: the message centred near
-        // the top, stats in the top-left corner. Not over the menu's preview.
+        let overlays = [0, 1].map(|slot| self.overlays[slot].as_ref().map(|t| (t.width as f32, t.height as f32)));
+        // Text goes where the Slint window shows it; not over the menu's preview.
         let show_overlays = MODE.with(|m| m.get()) != Mode::Preview;
-        let overlay_rect = |slot: usize, centred: bool| match &self.overlays[slot] {
-            Some(t) if show_overlays => {
-                let (w, h) = (t.width as f32, t.height as f32);
-                let margin = (out_h * 0.012).round();
-                let x = if centred { ((out_w - w) / 2.0).round() } else { margin };
-                let y = if centred { (out_h * 0.05).round() } else { margin };
-                [x, y, w, h]
-            }
-            _ => [0.0; 4],
-        };
-        let params = Params {
-            top_rect: rect(placement.top),
-            bottom_rect: rect(placement.bottom),
-            top_size: size(&frame.top).map(|(w, h)| [w, h]).unwrap_or_default(),
-            bottom_size: size(&frame.bottom).map(|(w, h)| [w, h]).unwrap_or_default(),
-            top_style,
-            bottom_style,
-            edge,
-            peak: peak_nits / SCRGB_NITS,
-            top_gain,
-            bottom_gain,
-            top_line,
-            bottom_line,
-            toast_rect: overlay_rect(0, true),
-            stats_rect: overlay_rect(1, false),
-            overlay_gain: settings.hdr_brightness / SCRGB_NITS,
-            _pad: [0.0; 3],
-        };
+        let params = shader_params(frame, settings, out_w, out_h, peak_nits, bfi_gain, overlays, show_overlays, false);
 
         let target = self.render_target()?;
         unsafe {
@@ -945,18 +781,7 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::{compile, effective_style, filter_mean, fine_line_width};
-
-    #[test]
-    fn small_screens_get_thin_lines() {
-        // The 0.4x bottom screen on a 4K side-by-side layout is ~2.9 pixels per 3DS pixel.
-        assert_eq!(effective_style(1, 2.9), 2);
-        assert_eq!(effective_style(3, 2.9), 4);
-        assert_eq!(effective_style(2, 2.9), 2);
-        assert_eq!(effective_style(1, 1.9), 0);
-        assert_eq!(effective_style(1, 7.0), 1);
-        assert!(filter_mean(4, 0.42, 2.9) < 1.0);
-    }
+    use super::compile;
     use windows::core::s;
 
     /// The shader is only compiled when HDR is turned on, so check it here.
@@ -964,23 +789,5 @@ mod tests {
     fn shader_compiles() {
         compile(s!("vs_main"), s!("vs_5_0")).unwrap();
         compile(s!("ps_main"), s!("ps_5_0")).unwrap();
-    }
-
-    #[test]
-    fn filter_mean_bounds() {
-        assert_eq!(filter_mean(0, 0.5, 9.0), 1.0);
-        let lcd = filter_mean(1, 0.18, 9.0);
-        assert!(lcd > 0.6 && lcd < 0.9, "{lcd}");
-        assert!(filter_mean(1, 0.36, 9.0) < lcd);
-        assert!(filter_mean(3, 0.18, 9.0) > lcd);
-    }
-
-    #[test]
-    fn fine_grid_lines_are_whole_pixels() {
-        assert_eq!(fine_line_width(3.0), 1.0);
-        assert_eq!(fine_line_width(7.27), 1.0);
-        assert_eq!(fine_line_width(9.0), 2.0);
-        // Thicker lines (relative to the pixel) let less light through.
-        assert!(filter_mean(2, 0.42, 9.0) < filter_mean(2, 0.42, 7.27));
     }
 }

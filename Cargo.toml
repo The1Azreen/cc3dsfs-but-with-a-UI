@@ -21,8 +21,23 @@ gilrs = "0.11.2"
 # Linux / Raspberry Pi: draw straight to the display through DRM/KMS
 # (no X11 or Wayland needed) for kiosk mode, reading input with libinput.
 # The software renderer is a fallback for GPUs without usable OpenGL ES.
+#
+# On a Linux desktop (X11 or Wayland) Slint uses winit instead; the winit
+# window is needed to tell X11 from Wayland and to find the monitors.
 [target.'cfg(target_os = "linux")'.dependencies]
-slint = { version = "1.18.1", features = ["backend-linuxkms-noseat", "renderer-software"] }
+slint = { version = "1.18.1", features = ["backend-linuxkms-noseat", "renderer-software", "raw-window-handle-06", "unstable-winit-030"] }
+raw-window-handle = "0.6.2"
+# Screenshots to the clipboard, on X11 and Wayland.
+arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
+# HDR output on Wayland: a Vulkan subsurface of the main window, and the
+# compositor's colour management to find the display's HDR state. The
+# overlay text is drawn with a system font.
+ash = "0.38"
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+ab_glyph = "0.2"
+fontdb = "0.24"
 
 # Windows: HDR output window rendered with Direct3D 11 (Slint draws SDR only).
 [target.'cfg(windows)'.dependencies]
@@ -46,6 +61,8 @@ windows = { version = "0.61", features = [
 
 [build-dependencies]
 slint-build = "1.18.1"
+# Compiles the Linux HDR shader (WGSL) to SPIR-V.
+naga = { version = "30", features = ["wgsl-in", "spv-out"] }
 zip = { version = "9.0.2", default-features = false, features = ["deflate"] }
 winresource = "0.1"
 

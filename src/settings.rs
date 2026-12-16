@@ -1,4 +1,5 @@
-//! Persistent settings and profile slots, stored as JSON in %APPDATA%\cc3dsfs.
+//! Persistent settings and profile slots, stored as JSON in %APPDATA%\cc3dsfs
+//! (Windows) or ~/.config/cc3dsfs-revamped (Linux).
 
 use std::path::PathBuf;
 
@@ -69,6 +70,11 @@ pub struct Settings {
     /// Last size and position of the main and split bottom windows.
     pub window: Option<WindowGeometry>,
     pub bottom_window: Option<WindowGeometry>,
+    /// Last size and position of the pop-out menu window.
+    pub menu_window_geometry: Option<WindowGeometry>,
+    /// Open the HOME Menu and settings in their own window, leaving the
+    /// main window to the game.
+    pub menu_window: bool,
     pub fullscreen: bool,
     pub split_windows: bool,
     pub auto_connect: bool,
@@ -120,6 +126,8 @@ impl Default for Settings {
             audio_delay_ms: 0,
             window: None,
             bottom_window: None,
+            menu_window_geometry: None,
+            menu_window: false,
             fullscreen: false,
             split_windows: false,
             auto_connect: true,
@@ -134,8 +142,39 @@ impl Default for Settings {
     }
 }
 
+/// On Linux the original cc3dsfs keeps its settings in ~/.config/cc3dsfs,
+/// so this version uses its own folder there.
+#[cfg(target_os = "linux")]
+const CONFIG_FOLDER: &str = "cc3dsfs-revamped";
+#[cfg(not(target_os = "linux"))]
+const CONFIG_FOLDER: &str = "cc3dsfs";
+
 fn config_dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("cc3dsfs")
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join(CONFIG_FOLDER);
+    #[cfg(target_os = "linux")]
+    migrate_linux_settings(&base.join("cc3dsfs"), &dir);
+    dir
+}
+
+/// Earlier Linux builds (and the Pi kiosk) kept their settings in
+/// ~/.config/cc3dsfs: copy them over the first time. The original
+/// cc3dsfs's own files there (*.cfg) are left alone.
+#[cfg(target_os = "linux")]
+fn migrate_linux_settings(old: &std::path::Path, new: &std::path::Path) {
+    if new.exists() || !old.join("settings.json").exists() {
+        return;
+    }
+    if std::fs::create_dir_all(new).is_err() {
+        return;
+    }
+    let names = std::iter::once("settings.json".to_string()).chain((1..=NUM_PROFILES).map(|n| format!("profile_{n}.json")));
+    for name in names {
+        let from = old.join(&name);
+        if from.exists() {
+            let _ = std::fs::copy(&from, new.join(&name));
+        }
+    }
 }
 
 fn settings_path() -> PathBuf {

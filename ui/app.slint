@@ -202,7 +202,7 @@ component Page inherits Rectangle {
 
 export component AppWindow inherits Window {
     // The board's name tells two windows (two boards) apart in the taskbar.
-    title: root.connected ? "cc3dsfs - " + root.device-name : "cc3dsfs";
+    title: root.menu-only ? "cc3dsfs - HOME Menu" : root.connected ? "cc3dsfs - " + root.device-name : "cc3dsfs";
     icon: @image-url("../assets/icon.png");
     preferred-width: 800px;
     preferred-height: 720px;
@@ -231,6 +231,9 @@ export component AppWindow inherits Window {
     // Running as a Raspberry Pi kiosk: always fullscreen, single output,
     // Power page instead of Quit.
     in property <bool> kiosk;
+    // This window is the pop-out menu: the HOME Menu and its pages only,
+    // never the game.
+    in property <bool> menu-only;
 
     // --- Settings (two-way, persisted by Rust)
     in-out property <int> layout;
@@ -274,6 +277,9 @@ export component AppWindow inherits Window {
     in property <string> stats;
     in-out property <bool> fullscreen;
     in-out property <bool> split-windows;
+    // The menu opens in its own window (`menu-only`), and this one keeps
+    // showing the game.
+    in-out property <bool> menu-window;
     in-out property <bool> auto-connect: true;
     in-out property <int> theme: 0;
     in-out property <int> filter-style;
@@ -293,10 +299,18 @@ export component AppWindow inherits Window {
     // --- UI state
     in-out property <bool> menu-open;
     in-out property <string> page: "";
-    property <bool> show-menu: menu-open || !connected;
+    // With the menu in its own window, this one only shows the game.
+    property <bool> show-menu: root.menu-only || (!root.menu-window && (root.menu-open || !root.connected));
     changed show-menu => {
         root.menu-visibility-changed(root.show-menu);
         root.refocus();
+    }
+    // With the menu in its own window, opening and closing the menu (Esc,
+    // right click, HOME, Resume) opens and closes that window.
+    changed menu-open => {
+        if (root.menu-only || root.menu-window) {
+            root.popout-menu(root.menu-open);
+        }
     }
     changed page => {
         root.refocus();
@@ -314,7 +328,9 @@ export component AppWindow inherits Window {
     // Start / HOME on a controller: open the HOME Menu, or close it and
     // go back to the game.
     public function menu-button() {
-        if (root.show-menu && root.connected) {
+        if (root.menu-only || root.menu-window) {
+            root.menu-open = !root.menu-open;
+        } else if (root.show-menu && root.connected) {
             root.page = "";
             root.menu-open = false;
         } else {
@@ -323,7 +339,7 @@ export component AppWindow inherits Window {
     }
     property <bool> show-home-hint;
     // Pages that change what the screens look like are shown next to the live capture.
-    property <bool> live-preview: connected && (page == "layout" || page == "video" || page == "3d" || page == "presets");
+    property <bool> live-preview: connected && !menu-only && (page == "layout" || page == "video" || page == "3d" || page == "presets");
     property <bool> panel-side: root.width >= 760px;
     property <length> panel-w: panel-side ? min(460px, root.width * 0.45) : root.width;
     property <length> panel-h: panel-side ? root.height : root.height * 0.55;
@@ -347,6 +363,8 @@ export component AppWindow inherits Window {
     callback reset-settings();
     callback apply-preset(int);
     callback menu-visibility-changed(bool);
+    // Open (true) or close the pop-out menu window.
+    callback popout-menu(bool);
     in property <[DeviceItem]> presets;
     callback quit();
     callback power(string);
@@ -465,7 +483,7 @@ export component AppWindow inherits Window {
             if (e.text == Key.Escape) {
                 if (root.page != "") {
                     root.page = "";
-                } else if (root.connected) {
+                } else if (root.connected || root.menu-only || root.menu-window) {
                     root.menu-open = !root.menu-open;
                 }
                 return accept;
@@ -481,6 +499,7 @@ export component AppWindow inherits Window {
         }
 
         main-screens := Screens {
+            visible: !root.menu-only;
             x: 0;
             y: 0;
             width: root.live-preview && root.panel-side ? root.width - root.panel-w : root.width;
@@ -522,6 +541,25 @@ export component AppWindow inherits Window {
         Rectangle {
             visible: root.bfi-black && !root.show-menu;
             background: #000000;
+        }
+
+        // The game window, with the menu in its own window, before a board connects.
+        if root.menu-window && !root.menu-only && !root.connected: VerticalLayout {
+            alignment: center;
+            spacing: 8px;
+            Text {
+                horizontal-alignment: center;
+                text: root.connecting ? "Connecting to your capture board…" : "Waiting for a capture board";
+                color: #ffffff;
+                font-size: 22px;
+                font-weight: 700;
+            }
+            Text {
+                horizontal-alignment: center;
+                text: (root.status-message != "" ? root.status-message + "\n" : "") + "Esc or right click opens the HOME Menu";
+                color: #ffffffaa;
+                font-size: Theme.font-body;
+            }
         }
 
         // Right click toggles the HOME Menu; double click toggles fullscreen.
@@ -865,6 +903,12 @@ export component AppWindow inherits Window {
                         // Two-way, so the switch keeps following F11 and double clicks.
                         checked <=> root.fullscreen;
                         toggled => { root.toggle-fullscreen(); }
+                    }
+                    if !root.kiosk: ToggleRow {
+                        label: "Menu in its own window";
+                        hint: "The HOME Menu and settings open in a separate window, and the game keeps the whole main window";
+                        checked <=> root.menu-window;
+                        toggled => { root.changed(); }
                     }
                 }
 
