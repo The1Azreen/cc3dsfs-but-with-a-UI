@@ -226,7 +226,7 @@ export component AppWindow inherits Window {
     in property <[DeviceItem]> devices;
     in property <[string]> crop-names;
     in property <[string]> audio-devices;
-    in property <[bool]> profile-exists: [false, false, false, false];
+    in property <[bool]> profile-exists: [false, false, false, false, false, false, false, false, false, false];
     in property <string> toast;
     // Running as a Raspberry Pi kiosk: always fullscreen, single output,
     // Power page instead of Quit.
@@ -380,12 +380,13 @@ export component AppWindow inherits Window {
         if (root.show-menu) {
             return false;
         }
-        if (text.is-float() && text.to-float() >= 1 && text.to-float() <= 4 && text.character-count == 1) {
-            let slot = round(text.to-float()) - 1;
+        // 1-9 load profiles 1-9, 0 loads profile 10.
+        if (text.is-float() && text.character-count == 1 && round(text.to-float()) < root.profile-exists.length) {
+            let slot = text == "0" ? 9 : round(text.to-float()) - 1;
             if (root.profile-exists[slot]) {
                 root.load-profile(slot);
             } else {
-                root.notify("Profile " + text + " is empty");
+                root.notify("Profile " + (slot + 1) + " is empty");
             }
             return true;
         }
@@ -1215,7 +1216,7 @@ export component AppWindow inherits Window {
                     }
                     Row {
                         label: "Shortcuts";
-                        hint: "Esc: HOME Menu · F11: fullscreen · F12: screenshot · 1-4: load profile · Tab: layout · T: tate · D: 3D display · F: filter · G: colour · S: stats · M: mute · right click: menu";
+                        hint: "Esc: HOME Menu · F11: fullscreen · F12: screenshot · 1-9, 0: load profile · Tab: layout · T: tate · D: 3D display · F: filter · G: colour · S: stats · M: mute · right click: menu";
                     }
                     Row {
                         label: "About";

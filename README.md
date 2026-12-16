@@ -44,9 +44,9 @@ This is a Rust rewrite of [cc3dsfs](https://github.com/Lorenzooone/cc3dsfs) by L
 - Audio delay (0–300 ms) to line sound up with a TV or upscaler that adds video lag.
 - Stats overlay: capture and shown frame rates, bad transfers, 2D/3D, USB 2/3. With HDR output, the HDR window shows the stats and messages too.
 - Remembers the size and position of the main and bottom windows.
-- Shortcuts while capturing: 1–4 load a profile, Tab / Shift+Tab change the layout, T tate mode, D the 3D display, F the screen filter, G colour correction, S the stats overlay, M mute, F12 screenshot.
+- Shortcuts while capturing: 1–9 and 0 load profiles 1–10, Tab / Shift+Tab change the layout, T tate mode, D the 3D display, F the screen filter, G colour correction, S the stats overlay, M mute, F12 screenshot.
 - Keyboard and controller navigation: arrows (or the D-pad / left stick) move around the HOME Menu and pages, Left / Right change a setting, Enter (A) selects, Esc (B) goes back. On a controller, Start or HOME opens and closes the menu, Select takes a screenshot and LB / RB change the layout. Works with Xbox-style and most other controllers, on Windows and on the Pi kiosk.
-- 4 profile slots; settings are saved automatically.
+- 10 profile slots; settings are saved automatically.
 - Seven console-colour themes.
 
 ## Layout and Video

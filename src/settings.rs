@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const NUM_PROFILES: usize = 4;
+pub const NUM_PROFILES: usize = 10;
 
 /// A window's last size and position, in physical pixels. The position
 /// includes the window frame; the size is the inside of the window.
