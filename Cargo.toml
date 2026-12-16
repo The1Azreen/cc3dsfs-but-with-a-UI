@@ -21,8 +21,14 @@ gilrs = "0.11.2"
 # Linux / Raspberry Pi: draw straight to the display through DRM/KMS
 # (no X11 or Wayland needed) for kiosk mode, reading input with libinput.
 # The software renderer is a fallback for GPUs without usable OpenGL ES.
+#
+# On a Linux desktop (X11 or Wayland) Slint uses winit instead; the winit
+# window is needed to tell X11 from Wayland and to find the monitors.
 [target.'cfg(target_os = "linux")'.dependencies]
-slint = { version = "1.18.1", features = ["backend-linuxkms-noseat", "renderer-software"] }
+slint = { version = "1.18.1", features = ["backend-linuxkms-noseat", "renderer-software", "raw-window-handle-06", "unstable-winit-030"] }
+raw-window-handle = "0.6.2"
+# Screenshots to the clipboard, on X11 and Wayland.
+arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 
 # Windows: HDR output window rendered with Direct3D 11 (Slint draws SDR only).
 [target.'cfg(windows)'.dependencies]

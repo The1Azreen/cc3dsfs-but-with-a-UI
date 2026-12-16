@@ -1,0 +1,14 @@
+# Lets the user logged in at the desktop open Loopy capture boards, without
+# root. Installed to /etc/udev/rules.d/70-cc3dsfs-revamped.rules by linux/install.sh.
+# ("uaccess" has to be set before 73-seat-late.rules, hence the 70.)
+
+# Older 3DS and DS boards.
+SUBSYSTEM=="usb", ATTR{idVendor}=="16d0", ATTR{idProduct}=="06a3|0647", TAG+="uaccess"
+
+# New 3DS XL boards (FT601).
+SUBSYSTEM=="usb", ATTR{idVendor}=="0403", ATTR{idProduct}=="601e|601f|602a|602b|602c|602d|602f", TAG+="uaccess"
+
+# 2024 DS boards (FT232H). FTDI's D2XX library needs the kernel's serial
+# driver off the board, so unbind it; other FTDI serial adapters are untouched.
+SUBSYSTEM=="usb", ATTR{idVendor}=="0403", ATTR{idProduct}=="6014", TAG+="uaccess"
+ACTION=="bind", SUBSYSTEM=="usb", DRIVER=="ftdi_sio", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6014", ATTRS{product}=="NDS.*", RUN+="/bin/sh -c 'echo -n %k > /sys/bus/usb/drivers/ftdi_sio/unbind'"

@@ -26,6 +26,37 @@ jobs:
         name: cc3dsfs_windows_x64
         path: cc3dsfs
 
+  # Linux desktop (x86_64, X11 or Wayland). Built on Debian Bookworm so the
+  # binary also runs on older distributions (glibc 2.36).
+  linux:
+    runs-on: ubuntu-24.04
+    container: debian:bookworm
+    steps:
+    - name: Install build dependencies
+      run: |
+        apt-get update
+        apt-get install -y --no-install-recommends build-essential pkg-config curl ca-certificates git \
+          libasound2-dev libudev-dev libinput-dev libxkbcommon-dev libgbm-dev libdrm-dev libfontconfig1-dev
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@v2
+    - name: Test
+      run: cargo test
+    - name: Build release
+      run: cargo build --release
+    - name: Package
+      run: |
+        mkdir -p cc3dsfs-linux
+        cp -r linux cc3dsfs-linux/
+        cp target/release/cc3dsfs cc3dsfs-linux/linux/
+        cp assets/icon.png cc3dsfs-linux/linux/cc3dsfs-revamped.png
+        cp -r LICENSE README.md "other licenses" cc3dsfs-linux/
+        tar -czf cc3dsfs-linux-x86_64.tar.gz cc3dsfs-linux
+    - uses: actions/upload-artifact@v4
+      with:
+        name: cc3dsfs_linux_x86_64
+        path: cc3dsfs-linux-x86_64.tar.gz
+
   # Raspberry Pi (64-bit Raspberry Pi OS). Built on Debian Bookworm so the
   # binary also runs on older Pi OS releases (glibc 2.36).
   raspberry-pi:

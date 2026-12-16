@@ -3,6 +3,8 @@
 mod audio;
 mod bfi;
 mod capture;
+#[cfg(target_os = "linux")]
+mod desktop;
 mod gamepad;
 #[cfg(windows)]
 mod hdr;
@@ -64,6 +66,9 @@ struct App {
     save_timer: slint::Timer,
     /// Bad transfers since connecting, for the stats overlay.
     bad_total: Cell<u32>,
+    /// Holds the screenshot on the clipboard (X11 asks this program for it).
+    #[cfg(target_os = "linux")]
+    clipboard: RefCell<Option<arboard::Clipboard>>,
 }
 
 thread_local! {
@@ -462,6 +467,21 @@ impl App {
         if let Err(e) = result {
             self.toast(&format!("Window error: {e}"));
         }
+        #[cfg(target_os = "linux")]
+        if split {
+            let weak = bottom.as_weak();
+            desktop::when_created(
+                {
+                    let weak = weak.clone();
+                    move || weak.upgrade().is_some_and(|b| desktop::protocol(b.window()).is_some())
+                },
+                move || {
+                    if let Some(bottom) = weak.upgrade() {
+                        desktop::bring_onscreen(bottom.window());
+                    }
+                },
+            );
+        }
     }
 
     /// Press and release `key` in the main window, as if typed.
@@ -564,12 +584,20 @@ impl App {
             Ok(dir) => dir,
             Err(e) => return self.toast(&format!("Could not save screenshot: {e}")),
         };
-        #[cfg(windows)]
-        if let Some(image) = screenshot::stacked(screens.top.as_ref(), screens.bottom.as_ref()) {
-            if let Err(e) = screenshot::copy_to_clipboard(&image) {
-                return self.toast(&format!("Screenshot saved to {}, but not copied: {e}", dir.display()));
+        // The kiosk has no desktop, so no clipboard.
+        if !self.kiosk {
+            if let Some(image) = screenshot::stacked(screens.top.as_ref(), screens.bottom.as_ref()) {
+                #[cfg(windows)]
+                let copied = screenshot::copy_to_clipboard(&image);
+                #[cfg(target_os = "linux")]
+                let copied = screenshot::copy_to_clipboard(&mut self.clipboard.borrow_mut(), &image);
+                #[cfg(not(any(windows, target_os = "linux")))]
+                let copied: Result<(), String> = Err("not supported".into());
+                if let Err(e) = copied {
+                    return self.toast(&format!("Screenshot saved to {}, but not copied: {e}", dir.display()));
+                }
+                return self.toast(&format!("Screenshot saved to {} and copied", dir.display()));
             }
-            return self.toast(&format!("Screenshot saved to {} and copied", dir.display()));
         }
         self.toast(&format!("Screenshot saved to {}", dir.display()));
     }
@@ -615,7 +643,16 @@ impl App {
                 // Keep the normal size to go back to, and reopen maximized.
                 return previous.map(|g| WindowGeometry { maximized: true, ..g });
             }
-            let (pos, size) = (window.position(), window.size());
+            let size = window.size();
+            // Wayland doesn't tell windows where they are: keep the size only.
+            #[cfg(target_os = "linux")]
+            let pos = if desktop::positions_work(window) {
+                window.position()
+            } else {
+                previous.map(|g| slint::PhysicalPosition::new(g.x, g.y)).unwrap_or_default()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let pos = window.position();
             Some(WindowGeometry { x: pos.x, y: pos.y, width: size.width, height: size.height, maximized: false })
         }
         let mut s = self.settings.borrow_mut();
@@ -735,19 +772,25 @@ fn power_command(action: &str) -> Result<(), String> {
 
 /// Turn vsync on or off for the window being drawn. Slint's OpenGL renderer
 /// always asks for vsync, but the context is current during the rendering
-/// notifier, so its swap interval can be changed there (WGL on Windows).
-#[cfg(windows)]
+/// notifier, so its swap interval can be changed there (WGL on Windows,
+/// EGL or GLX on a Linux desktop).
+#[cfg(any(windows, target_os = "linux"))]
 fn apply_vsync(api: &slint::GraphicsAPI<'_>, applied: &mut Option<bool>, vsync: bool) {
     if *applied == Some(vsync) {
         return;
     }
     if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api {
-        let f = get_proc_address(c"wglSwapIntervalEXT");
-        if !f.is_null() {
-            // SAFETY: wglSwapIntervalEXT is BOOL WINAPI (int interval).
-            let swap_interval: extern "system" fn(i32) -> i32 = unsafe { std::mem::transmute(f) };
-            swap_interval(vsync as i32);
+        #[cfg(windows)]
+        {
+            let f = get_proc_address(c"wglSwapIntervalEXT");
+            if !f.is_null() {
+                // SAFETY: wglSwapIntervalEXT is BOOL WINAPI (int interval).
+                let swap_interval: extern "system" fn(i32) -> i32 = unsafe { std::mem::transmute(f) };
+                swap_interval(vsync as i32);
+            }
         }
+        #[cfg(target_os = "linux")]
+        desktop::set_swap_interval(get_proc_address, vsync as i32);
     }
     *applied = Some(vsync);
 }
@@ -758,7 +801,7 @@ fn apply_vsync(api: &slint::GraphicsAPI<'_>, applied: &mut Option<bool>, vsync: 
 /// vsync. Returns false when the renderer does not support hooks (software
 /// renderer).
 fn install_frame_hook(window: &slint::Window, bottom: bool, set_black: impl Fn(bool) + 'static) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let mut applied_vsync = None;
     window
         .set_rendering_notifier(move |state, _api| match state {
@@ -766,9 +809,12 @@ fn install_frame_hook(window: &slint::Window, bottom: bool, set_black: impl Fn(b
                 let mut black = false;
                 with_app(|app| {
                     black = app.bfi_frame(bottom);
-                    // BFI needs every refresh, so it keeps vsync on.
-                    #[cfg(windows)]
-                    apply_vsync(_api, &mut applied_vsync, app.settings.borrow().vsync || app.bfi_active(bottom));
+                    // BFI needs every refresh, so it keeps vsync on. The
+                    // kiosk always flips on vsync (DRM/KMS).
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if !app.kiosk {
+                        apply_vsync(_api, &mut applied_vsync, app.settings.borrow().vsync || app.bfi_active(bottom));
+                    }
                 });
                 set_black(black);
             }
@@ -801,6 +847,8 @@ fn restore_geometry(app: &App) {
             let y = g.y + 16;
             [g.x + 40, g.x + g.width as i32 / 2, g.x + g.width as i32 - 40].into_iter().any(|x| hdr::on_a_monitor(x, y))
         }
+        // On X11 the monitors are only known once the window is shown;
+        // see `desktop::bring_onscreen`.
         #[cfg(not(windows))]
         {
             let _ = g;
@@ -843,6 +891,13 @@ fn main() -> Result<(), slint::PlatformError> {
     // `--device <serial>`: only use that board (one per window when running two).
     let pinned_device = std::env::args().skip_while(|a| a != "--device").nth(1);
     let ui = AppWindow::new()?;
+    // Matches cc3dsfs-revamped.desktop, so desktops show the app's name and
+    // icon (Wayland has no other way to set a window's icon). Distinct from
+    // the original cc3dsfs, which may be installed too.
+    #[cfg(target_os = "linux")]
+    if !kiosk {
+        let _ = slint::set_xdg_app_id("cc3dsfs-revamped");
+    }
     let bottom = if kiosk { None } else { Some(BottomWindow::new()?) };
     let mut settings = Settings::load();
     if kiosk {
@@ -894,6 +949,8 @@ fn main() -> Result<(), slint::PlatformError> {
         pinned_device,
         save_timer: slint::Timer::default(),
         bad_total: Cell::new(0),
+        #[cfg(target_os = "linux")]
+        clipboard: RefCell::new(None),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
 
@@ -906,8 +963,8 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     app.bfi_supported.set(supported);
-    // The Pi kiosk always flips on vsync (DRM/KMS), so the toggle is Windows only.
-    ui.set_vsync_supported(cfg!(windows) && !kiosk && supported);
+    // The Pi kiosk always flips on vsync (DRM/KMS), so it has no toggle.
+    ui.set_vsync_supported(cfg!(any(windows, target_os = "linux")) && !kiosk && supported);
     if let Some(bottom) = &bottom {
         let weak = bottom.as_weak();
         install_frame_hook(bottom.window(), true, move |black| {
@@ -1111,6 +1168,14 @@ fn main() -> Result<(), slint::PlatformError> {
 
     restore_geometry(&app);
     ui.show()?;
+    #[cfg(target_os = "linux")]
+    if !kiosk {
+        let weak = ui.as_weak();
+        desktop::when_created(
+            move || weak.upgrade().is_some_and(|ui| desktop::protocol(ui.window()).is_some()),
+            || with_app(|app| desktop::bring_onscreen(app.ui.window())),
+        );
+    }
     if !kiosk && app.settings.borrow().window.is_some_and(|g| g.maximized) {
         ui.window().set_maximized(true);
     }

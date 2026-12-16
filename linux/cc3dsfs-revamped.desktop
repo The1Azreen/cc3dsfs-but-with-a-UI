@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=cc3dsfs Revamped
+GenericName=Capture Board Viewer
+Comment=View Loopy 3DS and DS capture boards, with a 3DS HOME Menu style UI
+Exec=cc3dsfs-revamped
+Icon=cc3dsfs-revamped
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=3DS;DS;Nintendo;capture;Loopy;cc3dsfs;
+StartupWMClass=cc3dsfs-revamped
+SingleMainWindow=false

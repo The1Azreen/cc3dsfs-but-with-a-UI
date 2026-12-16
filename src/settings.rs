@@ -1,4 +1,5 @@
-//! Persistent settings and profile slots, stored as JSON in %APPDATA%\cc3dsfs.
+//! Persistent settings and profile slots, stored as JSON in %APPDATA%\cc3dsfs
+//! (Windows) or ~/.config/cc3dsfs-revamped (Linux).
 
 use std::path::PathBuf;
 
@@ -134,8 +135,39 @@ impl Default for Settings {
     }
 }
 
+/// On Linux the original cc3dsfs keeps its settings in ~/.config/cc3dsfs,
+/// so this version uses its own folder there.
+#[cfg(target_os = "linux")]
+const CONFIG_FOLDER: &str = "cc3dsfs-revamped";
+#[cfg(not(target_os = "linux"))]
+const CONFIG_FOLDER: &str = "cc3dsfs";
+
 fn config_dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("cc3dsfs")
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join(CONFIG_FOLDER);
+    #[cfg(target_os = "linux")]
+    migrate_linux_settings(&base.join("cc3dsfs"), &dir);
+    dir
+}
+
+/// Earlier Linux builds (and the Pi kiosk) kept their settings in
+/// ~/.config/cc3dsfs: copy them over the first time. The original
+/// cc3dsfs's own files there (*.cfg) are left alone.
+#[cfg(target_os = "linux")]
+fn migrate_linux_settings(old: &std::path::Path, new: &std::path::Path) {
+    if new.exists() || !old.join("settings.json").exists() {
+        return;
+    }
+    if std::fs::create_dir_all(new).is_err() {
+        return;
+    }
+    let names = std::iter::once("settings.json".to_string()).chain((1..=NUM_PROFILES).map(|n| format!("profile_{n}.json")));
+    for name in names {
+        let from = old.join(&name);
+        if from.exists() {
+            let _ = std::fs::copy(&from, new.join(&name));
+        }
+    }
 }
 
 fn settings_path() -> PathBuf {
