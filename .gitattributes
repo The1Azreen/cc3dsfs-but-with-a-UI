@@ -1,3 +1,4 @@
-# Scripts and config for the Raspberry Pi must keep Unix line endings.
+# Scripts and config for Linux and the Raspberry Pi must keep Unix line endings.
 *.sh text eol=lf
 pi/** text eol=lf
+linux/** text eol=lf

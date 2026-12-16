@@ -1,6 +1,6 @@
 //! Saves the screens as shown (crop, rotation and 3D mode applied, no
-//! screen filter) as PNG files in Pictures\cc3dsfs, and on Windows copies
-//! them to the clipboard as one image.
+//! screen filter) as PNG files in Pictures/cc3dsfs, and copies them to the
+//! clipboard as one image (Windows and Linux desktops).
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -27,7 +27,6 @@ fn write_png(path: &Path, plane: &Plane) -> Result<(), String> {
 }
 
 /// The shown screens in one image: top above bottom, each centred, on black.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn stacked(top: Option<&Plane>, bottom: Option<&Plane>) -> Option<Plane> {
     let planes: Vec<&Plane> = [top, bottom].into_iter().flatten().collect();
     let width = planes.iter().map(|p| p.width).max()?;
@@ -111,6 +110,24 @@ pub fn copy_to_clipboard(plane: &Plane) -> Result<(), String> {
         let _ = CloseClipboard();
         result
     }
+}
+
+/// Puts the image on the clipboard (as PNG, on X11 or Wayland). `clipboard`
+/// is kept by the caller: on X11 this program has to keep answering paste
+/// requests, which stops once the last clipboard handle is dropped.
+#[cfg(target_os = "linux")]
+pub fn copy_to_clipboard(clipboard: &mut Option<arboard::Clipboard>, plane: &Plane) -> Result<(), String> {
+    if clipboard.is_none() {
+        *clipboard = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+    }
+    let rgba: Vec<u8> = plane.rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+    let image = arboard::ImageData { width: plane.width, height: plane.height, bytes: rgba.into() };
+    let result = clipboard.as_mut().unwrap().set_image(image).map_err(|e| e.to_string());
+    if result.is_err() {
+        // Try a fresh connection next time (the display may have restarted).
+        *clipboard = None;
+    }
+    result
 }
 
 /// Writes `<stamp>_top.png` and `<stamp>_bottom.png` (for the screens that

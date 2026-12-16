@@ -3,12 +3,14 @@
 mod audio;
 mod bfi;
 mod capture;
+#[cfg(target_os = "linux")]
+mod desktop;
 mod gamepad;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod hdr;
 // The HDR window lays screens out outside Slint; everywhere, tate mode's
 // arrangement comes from here.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod layout;
 mod presets;
 mod screenshot;
@@ -36,13 +38,14 @@ struct App {
     kiosk: bool,
     /// Whether the HOME Menu (or a page) is showing over the capture.
     menu_shown: Cell<bool>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     hdr: RefCell<Option<hdr::HdrOutput>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     hdr_visible: Cell<bool>,
     /// Where the HDR window sits over the main window: the live preview, or
-    /// the game in window mode (None when fullscreen or hidden).
-    #[cfg(windows)]
+    /// the game in window mode (None when fullscreen or hidden). On Wayland
+    /// it is always over the window, fullscreen too.
+    #[cfg(any(windows, target_os = "linux"))]
     hdr_preview: Cell<Option<(hdr::Mode, [i32; 4])>>,
     capture: CaptureManager,
     audio: RefCell<AudioOutput>,
@@ -64,6 +67,9 @@ struct App {
     save_timer: slint::Timer,
     /// Bad transfers since connecting, for the stats overlay.
     bad_total: Cell<u32>,
+    /// Holds the screenshot on the clipboard (X11 asks this program for it).
+    #[cfg(target_os = "linux")]
+    clipboard: RefCell<Option<arboard::Clipboard>>,
 }
 
 thread_local! {
@@ -265,11 +271,22 @@ impl App {
             };
             self.ui.set_hdr_status(status.into());
         }
+        #[cfg(target_os = "linux")]
+        {
+            let info = hdr::parent_of(self.ui.window()).and_then(|p| hdr::display_info(&p));
+            let status = match info {
+                Some(d) if d.hdr_enabled && d.max_nits > 0.0 => format!("HDR display, {:.0} nits peak. Also shown in this preview", d.max_nits),
+                Some(d) if d.hdr_enabled => "HDR display. Also shown in this preview".to_string(),
+                Some(_) => "Turn on HDR for this display in your desktop's display settings first".to_string(),
+                None => "Needs a Wayland desktop with colour management (KDE Plasma 6, GNOME 48 or newer)".to_string(),
+            };
+            self.ui.set_hdr_status(status.into());
+        }
     }
 
     /// Show, hide, create or drop the HDR window to match the settings and menu.
     fn update_hdr(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let s = self.settings.borrow();
             if !s.hdr_output || self.kiosk {
@@ -278,14 +295,24 @@ impl App {
                 self.hdr_preview.set(None);
                 return;
             }
-            self.hdr
-                .borrow_mut()
-                .get_or_insert_with(|| {
-                    hdr::HdrOutput::new(|event| {
-                        let _ = slint::invoke_from_event_loop(move || with_app(|app| app.handle_hdr_event(event)));
-                    })
-                })
-                .settings(&s);
+            let events = |event| {
+                let _ = slint::invoke_from_event_loop(move || with_app(|app| app.handle_hdr_event(event)));
+            };
+            let mut output = self.hdr.borrow_mut();
+            if output.is_none() {
+                #[cfg(windows)]
+                {
+                    *output = Some(hdr::HdrOutput::new(events));
+                }
+                // A subsurface of the main window, so Wayland only.
+                #[cfg(target_os = "linux")]
+                {
+                    *output = hdr::parent_of(self.ui.window()).map(|parent| hdr::HdrOutput::new(parent, events));
+                }
+            }
+            if let Some(output) = output.as_ref() {
+                output.settings(&s);
+            }
         }
         self.place_hdr();
     }
@@ -362,6 +389,44 @@ impl App {
             self.hdr_visible.set(fullscreen || preview.is_some());
             self.hdr_preview.set(preview.map(|(_, mode, rect)| (mode, rect)));
         }
+        // On Wayland the HDR surface is part of the main window: over all of
+        // it while the game shows (fullscreen or not), or over the preview.
+        #[cfg(target_os = "linux")]
+        {
+            let hdr = self.hdr.borrow();
+            let Some(output) = hdr.as_ref() else { return };
+            let window = self.ui.window();
+            let connected = self.connected.borrow().is_some();
+            let game = connected && !self.menu_shown.get();
+            let placement = if !connected || window.is_minimized() || !window.is_visible() {
+                None
+            } else if game {
+                let size = window.size();
+                let mode = if window.is_fullscreen() { hdr::Mode::Fullscreen } else { hdr::Mode::Windowed };
+                Some((mode, [0, 0, size.width as i32, size.height as i32]))
+            } else if self.ui.get_hdr_preview() {
+                let scale = window.scale_factor();
+                let w = (self.ui.get_preview_width() * scale).round() as i32;
+                let h = (self.ui.get_preview_height() * scale).round() as i32;
+                Some((hdr::Mode::Preview, [0, 0, w, h]))
+            } else {
+                None
+            }
+            .filter(|(_, r)| r[2] > 0 && r[3] > 0);
+            let previous = self.hdr_preview.get();
+            if let Some((mode, rect)) = placement {
+                if !self.hdr_visible.get() || previous != Some((mode, rect)) {
+                    output.place(rect, window.scale_factor() as f64, mode);
+                    // A subsurface moves with the main window's next commit.
+                    window.request_redraw();
+                }
+            } else if self.hdr_visible.get() {
+                output.hide();
+                window.request_redraw();
+            }
+            self.hdr_visible.set(placement.is_some());
+            self.hdr_preview.set(placement);
+        }
     }
 
     /// Switch the main window between fullscreen and window mode.
@@ -379,7 +444,7 @@ impl App {
         self.place_hdr();
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn handle_hdr_event(&self, event: hdr::HdrEvent) {
         match event {
             hdr::HdrEvent::OpenMenu => {
@@ -387,6 +452,7 @@ impl App {
                 let _ = self.ui.show();
                 // Take the focus back from the HDR window, or Windows shows
                 // the taskbar over the fullscreen menu.
+                #[cfg(windows)]
                 if let Some(hwnd) = self.main_hwnd() {
                     hdr::activate(hwnd);
                 }
@@ -400,7 +466,17 @@ impl App {
                 self.ui.invoke_hotkey(text.into());
             }
             hdr::HdrEvent::ToggleFullscreen => self.toggle_fullscreen(),
-            hdr::HdrEvent::Error(e) => self.toast(&e),
+            hdr::HdrEvent::Notice(message) => self.toast(&message),
+            hdr::HdrEvent::Error(e) => {
+                self.toast(&e);
+                // On Wayland the output has stopped: turn the setting off, so
+                // the game shows in the normal window and the switch says so.
+                #[cfg(target_os = "linux")]
+                {
+                    self.ui.set_hdr_output(false);
+                    self.ui.invoke_settings_changed();
+                }
+            }
         }
     }
 
@@ -414,7 +490,7 @@ impl App {
         if bottom {
             s.split_windows
         } else {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if self.hdr_visible.get() {
                 return false;
             }
@@ -438,7 +514,7 @@ impl App {
         let (mut hz, mut supported) = (self.bfi.borrow().refresh_hz(), self.bfi_supported.get());
         // With HDR output on, the game is shown (and measured) by the HDR
         // window, which is hidden while this page is open.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(output) = self.hdr.borrow().as_ref() {
             (hz, supported) = (output.refresh_hz(), true);
         }
@@ -461,6 +537,21 @@ impl App {
         let result = if split { bottom.show() } else { bottom.hide() };
         if let Err(e) = result {
             self.toast(&format!("Window error: {e}"));
+        }
+        #[cfg(target_os = "linux")]
+        if split {
+            let weak = bottom.as_weak();
+            desktop::when_created(
+                {
+                    let weak = weak.clone();
+                    move || weak.upgrade().is_some_and(|b| desktop::protocol(b.window()).is_some())
+                },
+                move || {
+                    if let Some(bottom) = weak.upgrade() {
+                        desktop::bring_onscreen(bottom.window());
+                    }
+                },
+            );
         }
     }
 
@@ -511,7 +602,7 @@ impl App {
     /// The HDR window covers the Slint window's message and stats, so it
     /// draws its own copies.
     fn sync_hdr_overlay(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(output) = self.hdr.borrow().as_ref() {
             let stats = if self.settings.borrow().show_stats && self.connected.borrow().is_some() { self.ui.get_stats().to_string() } else { String::new() };
             output.overlay(self.ui.get_toast().to_string(), stats);
@@ -528,9 +619,9 @@ impl App {
         let mut options = view::RenderOptions::from_settings(&s);
         // Row-interleaved 3D is built at the top screen's size in the main
         // window. The HDR window lays screens out itself, so it gets the left eye.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let hdr = self.hdr_visible.get();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let hdr = false;
         if options.mode_3d == view::Mode3d::Interleaved && !hdr {
             let ui = &self.ui;
@@ -564,12 +655,20 @@ impl App {
             Ok(dir) => dir,
             Err(e) => return self.toast(&format!("Could not save screenshot: {e}")),
         };
-        #[cfg(windows)]
-        if let Some(image) = screenshot::stacked(screens.top.as_ref(), screens.bottom.as_ref()) {
-            if let Err(e) = screenshot::copy_to_clipboard(&image) {
-                return self.toast(&format!("Screenshot saved to {}, but not copied: {e}", dir.display()));
+        // The kiosk has no desktop, so no clipboard.
+        if !self.kiosk {
+            if let Some(image) = screenshot::stacked(screens.top.as_ref(), screens.bottom.as_ref()) {
+                #[cfg(windows)]
+                let copied = screenshot::copy_to_clipboard(&image);
+                #[cfg(target_os = "linux")]
+                let copied = screenshot::copy_to_clipboard(&mut self.clipboard.borrow_mut(), &image);
+                #[cfg(not(any(windows, target_os = "linux")))]
+                let copied: Result<(), String> = Err("not supported".into());
+                if let Err(e) = copied {
+                    return self.toast(&format!("Screenshot saved to {}, but not copied: {e}", dir.display()));
+                }
+                return self.toast(&format!("Screenshot saved to {} and copied", dir.display()));
             }
-            return self.toast(&format!("Screenshot saved to {} and copied", dir.display()));
         }
         self.toast(&format!("Screenshot saved to {}", dir.display()));
     }
@@ -615,7 +714,16 @@ impl App {
                 // Keep the normal size to go back to, and reopen maximized.
                 return previous.map(|g| WindowGeometry { maximized: true, ..g });
             }
-            let (pos, size) = (window.position(), window.size());
+            let size = window.size();
+            // Wayland doesn't tell windows where they are: keep the size only.
+            #[cfg(target_os = "linux")]
+            let pos = if desktop::positions_work(window) {
+                window.position()
+            } else {
+                previous.map(|g| slint::PhysicalPosition::new(g.x, g.y)).unwrap_or_default()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let pos = window.position();
             Some(WindowGeometry { x: pos.x, y: pos.y, width: size.width, height: size.height, maximized: false })
         }
         let mut s = self.settings.borrow_mut();
@@ -634,7 +742,7 @@ impl App {
         self.ui.set_top_src_h(src_h as f32);
         let top = screens.top.as_ref().map(view::plane_to_image).unwrap_or_default();
         let bottom = screens.bottom.as_ref().map(view::plane_to_image).unwrap_or_default();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.hdr_visible.get() {
             if let Some(output) = self.hdr.borrow().as_ref() {
                 output.frame(std::sync::Arc::new(hdr::HdrFrame { top: screens.top, bottom: screens.bottom }));
@@ -735,19 +843,25 @@ fn power_command(action: &str) -> Result<(), String> {
 
 /// Turn vsync on or off for the window being drawn. Slint's OpenGL renderer
 /// always asks for vsync, but the context is current during the rendering
-/// notifier, so its swap interval can be changed there (WGL on Windows).
-#[cfg(windows)]
+/// notifier, so its swap interval can be changed there (WGL on Windows,
+/// EGL or GLX on a Linux desktop).
+#[cfg(any(windows, target_os = "linux"))]
 fn apply_vsync(api: &slint::GraphicsAPI<'_>, applied: &mut Option<bool>, vsync: bool) {
     if *applied == Some(vsync) {
         return;
     }
     if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api {
-        let f = get_proc_address(c"wglSwapIntervalEXT");
-        if !f.is_null() {
-            // SAFETY: wglSwapIntervalEXT is BOOL WINAPI (int interval).
-            let swap_interval: extern "system" fn(i32) -> i32 = unsafe { std::mem::transmute(f) };
-            swap_interval(vsync as i32);
+        #[cfg(windows)]
+        {
+            let f = get_proc_address(c"wglSwapIntervalEXT");
+            if !f.is_null() {
+                // SAFETY: wglSwapIntervalEXT is BOOL WINAPI (int interval).
+                let swap_interval: extern "system" fn(i32) -> i32 = unsafe { std::mem::transmute(f) };
+                swap_interval(vsync as i32);
+            }
         }
+        #[cfg(target_os = "linux")]
+        desktop::set_swap_interval(get_proc_address, vsync as i32);
     }
     *applied = Some(vsync);
 }
@@ -758,7 +872,7 @@ fn apply_vsync(api: &slint::GraphicsAPI<'_>, applied: &mut Option<bool>, vsync: 
 /// vsync. Returns false when the renderer does not support hooks (software
 /// renderer).
 fn install_frame_hook(window: &slint::Window, bottom: bool, set_black: impl Fn(bool) + 'static) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let mut applied_vsync = None;
     window
         .set_rendering_notifier(move |state, _api| match state {
@@ -766,9 +880,12 @@ fn install_frame_hook(window: &slint::Window, bottom: bool, set_black: impl Fn(b
                 let mut black = false;
                 with_app(|app| {
                     black = app.bfi_frame(bottom);
-                    // BFI needs every refresh, so it keeps vsync on.
-                    #[cfg(windows)]
-                    apply_vsync(_api, &mut applied_vsync, app.settings.borrow().vsync || app.bfi_active(bottom));
+                    // BFI needs every refresh, so it keeps vsync on. The
+                    // kiosk always flips on vsync (DRM/KMS).
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if !app.kiosk {
+                        apply_vsync(_api, &mut applied_vsync, app.settings.borrow().vsync || app.bfi_active(bottom));
+                    }
                 });
                 set_black(black);
             }
@@ -801,6 +918,8 @@ fn restore_geometry(app: &App) {
             let y = g.y + 16;
             [g.x + 40, g.x + g.width as i32 / 2, g.x + g.width as i32 - 40].into_iter().any(|x| hdr::on_a_monitor(x, y))
         }
+        // On X11 the monitors are only known once the window is shown;
+        // see `desktop::bring_onscreen`.
         #[cfg(not(windows))]
         {
             let _ = g;
@@ -843,6 +962,13 @@ fn main() -> Result<(), slint::PlatformError> {
     // `--device <serial>`: only use that board (one per window when running two).
     let pinned_device = std::env::args().skip_while(|a| a != "--device").nth(1);
     let ui = AppWindow::new()?;
+    // Matches cc3dsfs-revamped.desktop, so desktops show the app's name and
+    // icon (Wayland has no other way to set a window's icon). Distinct from
+    // the original cc3dsfs, which may be installed too.
+    #[cfg(target_os = "linux")]
+    if !kiosk {
+        let _ = slint::set_xdg_app_id("cc3dsfs-revamped");
+    }
     let bottom = if kiosk { None } else { Some(BottomWindow::new()?) };
     let mut settings = Settings::load();
     if kiosk {
@@ -874,11 +1000,11 @@ fn main() -> Result<(), slint::PlatformError> {
         bottom: bottom.as_ref().map(|b| b.clone_strong()),
         kiosk,
         menu_shown: Cell::new(true),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         hdr: RefCell::new(None),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         hdr_visible: Cell::new(false),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         hdr_preview: Cell::new(None),
         capture,
         audio: RefCell::new(audio),
@@ -894,6 +1020,8 @@ fn main() -> Result<(), slint::PlatformError> {
         pinned_device,
         save_timer: slint::Timer::default(),
         bad_total: Cell::new(0),
+        #[cfg(target_os = "linux")]
+        clipboard: RefCell::new(None),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
 
@@ -906,8 +1034,8 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     app.bfi_supported.set(supported);
-    // The Pi kiosk always flips on vsync (DRM/KMS), so the toggle is Windows only.
-    ui.set_vsync_supported(cfg!(windows) && !kiosk && supported);
+    // The Pi kiosk always flips on vsync (DRM/KMS), so it has no toggle.
+    ui.set_vsync_supported(cfg!(any(windows, target_os = "linux")) && !kiosk && supported);
     if let Some(bottom) = &bottom {
         let weak = bottom.as_weak();
         install_frame_hook(bottom.window(), true, move |black| {
@@ -1103,7 +1231,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // Keep the HDR window over the live preview or the game as pages open and
     // close and the window moves, resizes or changes mode.
     let hdr_timer = slint::Timer::default();
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "linux")) && !kiosk {
         hdr_timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), || {
             with_app(|app| app.place_hdr())
         });
@@ -1111,6 +1239,21 @@ fn main() -> Result<(), slint::PlatformError> {
 
     restore_geometry(&app);
     ui.show()?;
+    #[cfg(target_os = "linux")]
+    if !kiosk {
+        let weak = ui.as_weak();
+        desktop::when_created(
+            move || weak.upgrade().is_some_and(|ui| desktop::protocol(ui.window()).is_some()),
+            || {
+                with_app(|app| {
+                    desktop::bring_onscreen(app.ui.window());
+                    // HDR draws into the window's Wayland surface; X11 has no HDR.
+                    app.ui.set_hdr_supported(hdr::parent_of(app.ui.window()).is_some());
+                    app.update_hdr();
+                })
+            },
+        );
+    }
     if !kiosk && app.settings.borrow().window.is_some_and(|g| g.maximized) {
         ui.window().set_maximized(true);
     }
